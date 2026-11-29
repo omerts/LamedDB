@@ -7,6 +7,7 @@ import type {
   AliasMap,
   CollectionInfo,
   CollectionSpec,
+  DeleteOptions,
   FilterScalar,
   JsonObject,
   JsonValue,
@@ -15,7 +16,15 @@ import type {
   PutOptions,
   RecordEnvelope,
 } from "../types.js";
-import { isPlainObject, isValidApiKey, LIMITS, parseCollectionName, parsePutOptions, preview } from "../validate.js";
+import {
+  isPlainObject,
+  isValidApiKey,
+  LIMITS,
+  parseCollectionName,
+  parseDeleteOptions,
+  parsePutOptions,
+  preview,
+} from "../validate.js";
 
 export interface LamedDBOptions {
   baseUrl: string;
@@ -83,8 +92,8 @@ export class CollectionClient {
     return getRecord(this.transport, this.name, id);
   }
 
-  delete(id: string): Promise<void> {
-    return deleteRecord(this.transport, this.name, id);
+  delete(id: string, options?: DeleteOptions): Promise<void> {
+    return deleteRecord(this.transport, this.name, id, options);
   }
 
   /** One page of records. Pass `nextCursor` back as `cursor` for the next page. */
@@ -189,8 +198,20 @@ async function getRecord(transport: Transport, collection: string, id: string): 
   return parseEnvelope(parsed);
 }
 
-async function deleteRecord(transport: Transport, collection: string, id: string): Promise<void> {
-  await requestJson(transport, "DELETE", recordPath(collection, id));
+async function deleteRecord(
+  transport: Transport,
+  collection: string,
+  id: string,
+  options?: DeleteOptions,
+): Promise<void> {
+  const deleteOptions = parseDeleteOptions(options);
+  const headers: Record<string, string> = {};
+
+  if (deleteOptions.ifVersion !== undefined) {
+    headers["if-match"] = `"${deleteOptions.ifVersion}"`;
+  }
+
+  await requestJson(transport, "DELETE", recordPath(collection, id), undefined, headers);
 }
 
 async function requestJson(

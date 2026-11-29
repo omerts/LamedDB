@@ -1,3 +1,4 @@
+import { LamedError } from "../errors.js";
 import type { AggregateGroup, AliasMap, CollectionInfo, FieldMap, JsonObject, RecordEnvelope } from "../types.js";
 import type { AggregateSpec, ListPosition, RecordFilter, RecordSort } from "./query.js";
 
@@ -70,6 +71,12 @@ export interface PutRecordResult {
   record: RecordEnvelope;
 }
 
+/** Options for one record delete. Unknown fields are rejected by `parseDeleteOptions`. */
+export interface DeleteRecordOptions {
+  /** When set, delete only if the stored version equals this value. */
+  ifVersion?: number;
+}
+
 /**
  * Persistence port for collection metadata and records.
  * A later engine can replace the in-memory adapter without changing the HTTP API.
@@ -88,10 +95,14 @@ export interface PutRecordResult {
  * When a successful record would exceed the collection's key cap, the oldest stored
  * key is dropped. Replaying a key does not make it newer.
  * `deleteRecord` must remove the record and keep the last version for that id.
- * It must not drop idempotency keys. A retry of the original put still returns
- * that result and does not recreate the record. A missing id returns false.
- * A missing collection throws not_found. The next put of a deleted id continues
- * at last version + 1.
+ * An optional `ifVersion` is checked in that same call. The compare and the
+ * delete must not be split by a yield. A matching version removes the record.
+ * A stale version, or `ifVersion` when the id is missing, throws
+ * precondition_failed and deletes nothing. Without `ifVersion`, a missing id
+ * returns false. It must not drop idempotency keys. A retry of the original
+ * put still returns that result and does not recreate the record. A missing
+ * collection throws not_found. The next put of a deleted id continues at last
+ * version + 1.
  * `deleteCollection` removes the collection, its records, its version counters,
  * and its idempotency keys, and only those. A missing collection returns false.
  * `listRecords` returns the matching records in the sort order (the sort field,
@@ -117,9 +128,44 @@ export interface Store {
 
   getRecord(collection: string, id: string): Promise<RecordEnvelope | null>;
 
-  deleteRecord(collection: string, id: string): Promise<boolean>;
+  deleteRecord(collection: string, id: string, options?: DeleteRecordOptions): Promise<boolean>;
 
   listRecords(input: ListRecordsInput): Promise<ListRecordsResult>;
 
   aggregateRecords(input: AggregateRecordsInput): Promise<AggregateRecordsResult>;
+}
+
+/**
+ * The record a delete may remove.
+ * Without `ifVersion`, a missing record is `undefined` and the caller returns false.
+ * With `ifVersion`, a missing record or a different version throws `precondition_failed`
+ * and the caller must not delete. The caller then removes that record before another
+ * writer can commit: `MemoryStore` does not yield, and `PostgresStore` holds the
+ * collection row lock until commit.
+ */
+export function recordForDelete(
+  collection: string,
+  id: string,
+  existing: RecordEnvelope | undefined,
+  ifVersion: number | undefined,
+): RecordEnvelope | undefined {
+  if (existing === undefined) {
+    if (ifVersion !== undefined) {
+      throw new LamedError(
+        "precondition_failed",
+        `Record "${id}" was not found in collection "${collection}".`,
+      );
+    }
+
+    return undefined;
+  }
+
+  if (ifVersion !== undefined && existing.version !== ifVersion) {
+    throw new LamedError(
+      "precondition_failed",
+      `Record "${id}" in collection "${collection}" is version ${existing.version}, not ${ifVersion}.`,
+    );
+  }
+
+  return existing;
 }

@@ -295,13 +295,14 @@ async function route(
 
   if (method === "DELETE") {
     rejectUnexpectedQuery(url);
-    rejectIfMatch(req);
     rejectIdempotencyKey(req);
     rejectIfNoneMatch(req, "If-None-Match is not supported yet.");
 
+    const ifVersion = readIfMatch(req);
+
     await rejectUnexpectedBody(req, "Delete");
 
-    await service.deleteRecord(name, id);
+    await service.deleteRecord(name, id, ifVersion !== undefined ? { ifVersion } : undefined);
 
     return {
       status: 204,

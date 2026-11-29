@@ -7,17 +7,19 @@ import type {
   JsonObject,
   RecordEnvelope,
 } from "../types.js";
-import { assertNoEmbeddedNul, parseMemoryStoreOptions } from "../validate.js";
-import type {
-  AggregateRecordsInput,
-  AggregateRecordsResult,
-  CollectionState,
-  IdempotentPut,
-  ListRecordsInput,
-  ListRecordsResult,
-  PutRecordInput,
-  PutRecordResult,
-  Store,
+import { assertNoEmbeddedNul, parseDeleteOptions, parseMemoryStoreOptions } from "../validate.js";
+import {
+  recordForDelete,
+  type AggregateRecordsInput,
+  type AggregateRecordsResult,
+  type CollectionState,
+  type DeleteRecordOptions,
+  type IdempotentPut,
+  type ListRecordsInput,
+  type ListRecordsResult,
+  type PutRecordInput,
+  type PutRecordResult,
+  type Store,
 } from "./store.js";
 import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
 
@@ -254,15 +256,12 @@ export class MemoryStore implements Store {
     };
   }
 
-  async deleteRecord(collection: string, id: string): Promise<boolean> {
-    if (!this.collections.has(collection)) {
-      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
-    }
+  async deleteRecord(collection: string, id: string, options?: DeleteRecordOptions): Promise<boolean> {
+    const ifVersion = parseDeleteOptions(options).ifVersion;
 
-    // Leave the version counter in place. The next put continues at last + 1,
-    // so an ETag from before this delete cannot match the recreated record.
-
-    return this.records.get(collection)?.delete(id) ?? false;
+    // removeRecord does not await, so the version check and the delete finish
+    // before another caller can enter. A stale If-Match cannot remove a newer put.
+    return this.removeRecord(collection, id, ifVersion);
   }
 
   /**
@@ -310,6 +309,27 @@ export class MemoryStore implements Store {
     const records = [...(this.records.get(input.collection)?.values() ?? [])];
 
     return { groups: [computeAggregates(records, input.filters, input.aggregates)] };
+  }
+
+  /**
+   * Synchronous on purpose. An await between the version check and the map
+   * delete would let a put land and then be removed by a stale If-Match.
+   */
+  private removeRecord(collection: string, id: string, ifVersion: number | undefined): boolean {
+    if (!this.collections.has(collection)) {
+      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+    }
+
+    const records = this.records.get(collection);
+    const target = recordForDelete(collection, id, records?.get(id), ifVersion);
+
+    if (target === undefined || records === undefined) {
+      return false;
+    }
+
+    // Leave the version counter in place. The next put continues at last + 1,
+    // so an ETag from before this delete cannot match the recreated record.
+    return records.delete(id);
   }
 
   private bucket<T>(map: Map<string, Map<string, T>>, collection: string): Map<string, T> {

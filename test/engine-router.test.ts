@@ -743,7 +743,7 @@ function pinOnRead(): PinFixture {
     deleteCollection: (name) => primary.deleteCollection(name),
     putRecord: (input) => primary.putRecord(input),
     getRecord: (collection, id) => primary.getRecord(collection, id),
-    deleteRecord: (collection, id) => primary.deleteRecord(collection, id),
+    deleteRecord: (collection, id, options) => primary.deleteRecord(collection, id, options),
     listRecords: (input) => primary.listRecords(input),
     aggregateRecords: (input) => primary.aggregateRecords(input),
   };

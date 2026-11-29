@@ -48,6 +48,7 @@ export type {
   AggregateResult,
   CollectionInfo,
   CollectionSpec,
+  DeleteOptions,
   FieldMap,
   FieldType,
   FilterOperator,

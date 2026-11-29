@@ -90,6 +90,31 @@ export function parseIdempotencyKey(key: unknown): string {
   return key;
 }
 
+/** Runtime check for delete options. Unknown options are rejected, not ignored. */
+export function parseDeleteOptions(options: unknown): { ifVersion?: number } {
+  if (options === undefined) {
+    return {};
+  }
+
+  if (!isPlainObject(options)) {
+    throw new LamedError("invalid_argument", "Delete options must be an object.");
+  }
+
+  for (const key of Reflect.ownKeys(options)) {
+    if (key !== "ifVersion") {
+      throw new LamedError("invalid_argument", `Unknown delete option "${optionKeyName(key)}".`);
+    }
+  }
+
+  const ifVersion = parseIfVersion(options.ifVersion);
+
+  if (ifVersion === undefined) {
+    return {};
+  }
+
+  return { ifVersion };
+}
+
 /** Runtime check for put options. Unknown options are rejected, not ignored. */
 export function parsePutOptions(options: unknown): {
   createOnly: boolean;

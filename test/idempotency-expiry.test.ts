@@ -687,7 +687,7 @@ describe("deleting a collection drops its keys", () => {
       getCollection: (name) => store.getCollection(name),
       deleteCollection: (name) => store.deleteCollection(name),
       getRecord: (collection, id) => store.getRecord(collection, id),
-      deleteRecord: (collection, id) => store.deleteRecord(collection, id),
+      deleteRecord: (collection, id, options) => store.deleteRecord(collection, id, options),
       listRecords: (input) => store.listRecords(input),
       aggregateRecords: (input) => store.aggregateRecords(input),
       async putRecord(input) {
