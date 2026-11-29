@@ -119,6 +119,9 @@ export class PostgresStore implements Store {
   async migrate(): Promise<void> {
     await this.withTransaction(async (client) => {
       await client.query(`CREATE SCHEMA IF NOT EXISTS ${this.schemaSql}`);
+      // New schemas use json so object key order survives a round trip.
+      // An existing jsonb column is left unchanged. Converting it would rewrite the table
+      // under an exclusive lock, and jsonb has already dropped the original key order.
       await client.query(
         `CREATE TABLE IF NOT EXISTS ${this.collections} (
           name text PRIMARY KEY,
@@ -180,8 +183,6 @@ export class PostgresStore implements Store {
       await client.query(
         `INSERT INTO ${this.meta} (id, next_revision) VALUES (1, 1) ON CONFLICT (id) DO NOTHING`,
       );
-      // json stores the object text, so field lists and replayed documents keep their key order.
-      await this.keepJsonText(client);
     });
 
     await this.ensureIdempotencyOrderIndex();
@@ -567,37 +568,6 @@ export class PostgresStore implements Store {
    */
   protected async beforeCommit(): Promise<void> {
     return;
-  }
-
-  /** Turn jsonb columns left by an older migrate into json, which keeps key order. */
-  private async keepJsonText(client: PoolClient): Promise<void> {
-    const columns = [
-      { tableSql: this.collections, table: "collections", column: "fields" },
-      { tableSql: this.collections, table: "collections", column: "aliases" },
-      { tableSql: this.records, table: "records", column: "data" },
-      { tableSql: this.idempotency, table: "idempotency", column: "record_data" },
-    ];
-
-    for (const column of columns) {
-      const rows = await this.rows<{ udt_name: string }>(
-        client,
-        `SELECT udt_name
-         FROM information_schema.columns
-         WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
-        [this.schemaName, column.table, column.column],
-      );
-      const typeName = rows[0]?.udt_name;
-
-      if (typeName !== "jsonb") {
-        continue;
-      }
-
-      const columnSql = escapeIdentifier(column.column);
-
-      await client.query(
-        `ALTER TABLE ${column.tableSql} ALTER COLUMN ${columnSql} TYPE json USING ${columnSql}::json`,
-      );
-    }
   }
 
   private async allocateRevision(client: PoolClient): Promise<number> {

@@ -274,39 +274,21 @@ if (testDatabaseUrl === undefined) {
       }
     });
 
-    it("keeps field, alias, and document key order when older jsonb columns are migrated to json", async () => {
+    it("keeps field, alias, and document key order on a new schema", async () => {
       const schema = `j_${randomBytes(8).toString("hex")}`;
 
       schemas.push(schema);
 
       const store = new PostgresStore(contractStoreOptions(databaseUrl, schema, pool, undefined));
-      const qualified = escapeIdentifier(schema);
 
       try {
         await store.migrate();
-        await pool.query(`ALTER TABLE ${qualified}.collections ALTER COLUMN fields TYPE jsonb USING fields::jsonb`);
-        await pool.query(`ALTER TABLE ${qualified}.collections ALTER COLUMN aliases TYPE jsonb USING aliases::jsonb`);
-        await pool.query(`ALTER TABLE ${qualified}.records ALTER COLUMN data TYPE jsonb USING data::jsonb`);
-        await pool.query(
-          `ALTER TABLE ${qualified}.idempotency ALTER COLUMN record_data TYPE jsonb USING record_data::jsonb`,
-        );
-        await store.migrate();
         await store.migrate();
 
-        const types = await pool.query<{ udt_name: string }>(
-          `SELECT udt_name
-           FROM information_schema.columns
-           WHERE table_schema = $1
-             AND (
-               (table_name = 'collections' AND column_name IN ('fields', 'aliases'))
-               OR (table_name = 'records' AND column_name = 'data')
-               OR (table_name = 'idempotency' AND column_name = 'record_data')
-             )`,
-          [schema],
-        );
+        const types = await jsonColumnTypes(schema);
 
-        expect(types.rows).toHaveLength(4);
-        expect(types.rows.every((row) => row.udt_name === "json")).toBe(true);
+        expect(types).toHaveLength(4);
+        expect(types.every((typeName) => typeName === "json")).toBe(true);
 
         await store.createCollection(
           "orders",
@@ -351,6 +333,68 @@ if (testDatabaseUrl === undefined) {
 
         expect(Object.keys(replayed.record.data)).toEqual(["status", "totalCents", "createdAt"]);
         expect(replayed).toEqual(written);
+      } finally {
+        await store.close();
+      }
+    });
+
+    it("leaves an existing jsonb schema in place and still reads and writes it", async () => {
+      const schema = `o_${randomBytes(8).toString("hex")}`;
+
+      schemas.push(schema);
+
+      const store = new PostgresStore(contractStoreOptions(databaseUrl, schema, pool, undefined));
+      const qualified = escapeIdentifier(schema);
+
+      try {
+        await store.migrate();
+        await pool.query(`ALTER TABLE ${qualified}.collections ALTER COLUMN fields TYPE jsonb USING fields::jsonb`);
+        await pool.query(`ALTER TABLE ${qualified}.collections ALTER COLUMN aliases TYPE jsonb USING aliases::jsonb`);
+        await pool.query(`ALTER TABLE ${qualified}.records ALTER COLUMN data TYPE jsonb USING data::jsonb`);
+        await pool.query(
+          `ALTER TABLE ${qualified}.idempotency ALTER COLUMN record_data TYPE jsonb USING record_data::jsonb`,
+        );
+        await store.migrate();
+
+        const types = await jsonColumnTypes(schema);
+
+        expect(types).toHaveLength(4);
+        expect(types.every((typeName) => typeName === "jsonb")).toBe(true);
+
+        await store.createCollection("orders", { status: "string" }, { state: "status" });
+
+        const loaded = await store.getCollection("orders");
+
+        if (loaded === null) {
+          throw new Error("expected the collection to be stored");
+        }
+
+        const written = await store.putRecord({
+          collection: "orders",
+          id: "a",
+          data: { status: "open", note: "kept" },
+          createOnly: false,
+          collectionRevision: loaded.revision,
+          idempotency: { key: "once", fingerprint: "once" },
+        });
+        const replayed = await store.putRecord({
+          collection: "orders",
+          id: "a",
+          data: { note: "kept", status: "open" },
+          createOnly: false,
+          collectionRevision: loaded.revision,
+          idempotency: { key: "once", fingerprint: "once" },
+        });
+
+        expect(replayed).toEqual(written);
+        expect(await store.getRecord("orders", "a")).toEqual(written.record);
+        expect(await store.listRecords({
+          collection: "orders",
+          collectionRevision: loaded.revision,
+          filters: [{ field: "status", op: "eq", value: "open" }],
+          sort: { field: "id", direction: "asc" },
+          limit: 10,
+        })).toEqual({ records: [written.record], hasMore: false });
       } finally {
         await store.close();
       }
@@ -559,6 +603,22 @@ if (testDatabaseUrl === undefined) {
       }
     });
   });
+
+  async function jsonColumnTypes(schema: string): Promise<string[]> {
+    const types = await pool.query<{ udt_name: string }>(
+      `SELECT udt_name
+       FROM information_schema.columns
+       WHERE table_schema = $1
+         AND (
+           (table_name = 'collections' AND column_name IN ('fields', 'aliases'))
+           OR (table_name = 'records' AND column_name = 'data')
+           OR (table_name = 'idempotency' AND column_name = 'record_data')
+         )`,
+      [schema],
+    );
+
+    return types.rows.map((row) => row.udt_name);
+  }
 
   async function openStore(
     options: StoreContractOptions = {},
