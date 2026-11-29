@@ -209,7 +209,7 @@ const totals = await db.collection("orders").aggregate({
 // totals.groups[0] is { key: {}, orders: "1", revenueCents: "12900", earliest: "...", latest: "..." }
 ```
 
-`where` is optional. Omit it to match every record. It uses the same operators, aliases, and limits as [list filters](#list-records): shorthand equality or `{ gte: 1000 }`, up to 10 clauses, aliases included. `in` is an array in JSON.
+`where` is optional. Omit it to match every record. It uses the same operators, aliases, and limits as [list filters](#list-records): shorthand equality or `{ gte: 1000 }`, up to 10 clauses, aliases included. `in` is an array in JSON. JSON `null` means null or missing. The string `"null"` is that string. A list query parameter cannot tell those apart, so there the text `null` is only the sentinel.
 
 | Operator | Field | Empty input | Result |
 | --- | --- | --- | --- |

@@ -171,7 +171,8 @@ function accumulator(spec: AggregateSpec): Accumulator {
   }
 
   if (spec.op === "sum") {
-    let sum: number | null = null;
+    let sum = 0n;
+    let seen = false;
 
     return {
       name: spec.name,
@@ -182,10 +183,22 @@ function accumulator(spec: AggregateSpec): Accumulator {
           return;
         }
 
-        sum = sum === null ? value : addSafeInteger(sum, value, `Sum "${spec.name}"`);
+        seen = true;
+        sum += BigInt(value);
       },
       finish() {
-        return sum === null ? null : String(sum);
+        if (!seen) {
+          return null;
+        }
+
+        const min = BigInt(Number.MIN_SAFE_INTEGER);
+        const max = BigInt(Number.MAX_SAFE_INTEGER);
+
+        if (sum < min || sum > max) {
+          throw new LamedError("invalid_argument", `Sum "${spec.name}" is outside the safe integer range.`);
+        }
+
+        return sum.toString();
       },
     };
   }

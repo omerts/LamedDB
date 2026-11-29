@@ -37,8 +37,7 @@ export function parseAggregateBody(body: unknown): void {
 /** Turn a query body into filters and aggregates for one collection. */
 export function parseAggregateQuery(body: unknown, collection: CollectionState): ParsedAggregateQuery {
   const shape = readAggregateBody(body);
-  const filters =
-    shape.where === undefined ? [] : parseRecordFilters(normalizeWhere(shape.where), collection, "where");
+  const filters = shape.where === undefined ? [] : parseRecordFilters(shape.where, collection, "where", true);
 
   return {
     filters,
@@ -161,84 +160,6 @@ function compileSpec(spec: RawSpec, collection: CollectionState): AggregateSpec 
   return { name: spec.name, op: spec.op, field: resolved.field };
 }
 
-/**
- * List filters are parsed from strings. A JSON `where` may use numbers, null, and arrays.
- * Convert those into the string form `parseRecordFilters` already checks.
- */
-function normalizeWhere(value: unknown): unknown {
-  if (!isPlainObject(value)) {
-    return value;
-  }
-
-  const normalized: Record<string, unknown> = {};
-
-  for (const name of Object.keys(value)) {
-    const entry = value[name];
-
-    if (isPlainObject(entry)) {
-      const operators: Record<string, unknown> = {};
-
-      for (const op of Object.keys(entry)) {
-        defineOwn(operators, op, normalizeFilterInput(entry[op], op, `${name}[${op}]`));
-      }
-
-      defineOwn(normalized, name, operators);
-    } else {
-      defineOwn(normalized, name, normalizeFilterInput(entry, "eq", name));
-    }
-  }
-
-  return normalized;
-}
-
-function normalizeFilterInput(value: unknown, op: string, shown: string): unknown {
-  if (op === "in" && Array.isArray(value)) {
-    return joinInList(value, shown);
-  }
-
-  if (value === null && op !== "prefix" && op !== "in") {
-    return "null";
-  }
-
-  if (typeof value === "number" && Number.isSafeInteger(value)) {
-    return String(value);
-  }
-
-  return value;
-}
-
-function joinInList(values: readonly unknown[], shown: string): string {
-  if (values.length < 1 || values.length > LIMITS.maxInValues) {
-    throw invalid(`Filter ${preview(shown)} needs 1 to ${LIMITS.maxInValues} values.`, "where");
-  }
-
-  const parts: string[] = [];
-
-  for (const item of values) {
-    if (item === null) {
-      parts.push("null");
-      continue;
-    }
-
-    if (typeof item === "number" && Number.isSafeInteger(item)) {
-      parts.push(String(item));
-      continue;
-    }
-
-    if (typeof item !== "string") {
-      throw invalid(`Filter ${preview(shown)} needs a string, a safe integer, or null.`, "where");
-    }
-
-    if (item.includes(",")) {
-      throw invalid(`Filter ${preview(shown)} cannot contain a comma.`, "where");
-    }
-
-    parts.push(item);
-  }
-
-  return parts.join(",");
-}
-
 function invalid(message: string, parameter?: string): LamedError {
   return new LamedError("invalid_argument", message, parameter === undefined ? undefined : { parameter });
 }
@@ -249,13 +170,4 @@ function keyName(key: string | symbol): string {
   }
 
   return preview(key.description ?? "symbol");
-}
-
-function defineOwn(target: object, key: string, value: unknown): void {
-  Object.defineProperty(target, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
 }

@@ -900,6 +900,31 @@ export function runStoreContract(
         ).rejects.toMatchObject(rejection("invalid_argument"));
       });
 
+      it("sums a safe final total even when one order passes through an out-of-range partial sum", async () => {
+        const huge = Number.MAX_SAFE_INTEGER;
+        const tiny = Number.MIN_SAFE_INTEGER;
+        const orders: readonly (readonly [string, readonly (readonly [string, number])[]])[] = [
+          ["highFirst", [["a", huge], ["b", 1], ["c", -2]]],
+          ["highMiddle", [["a", 1], ["b", huge], ["c", -2]]],
+          ["highLast", [["a", -2], ["b", 1], ["c", huge]]],
+          ["lowFirst", [["a", tiny], ["b", -1], ["c", 2]]],
+        ];
+
+        for (const [name, rows] of orders) {
+          const stored = await collection(store, name, { totalCents: "integer" });
+
+          for (const [id, totalCents] of rows) {
+            await put(store, stored, id, { totalCents });
+          }
+
+          const total = rows.reduce((sum, [, value]) => sum + value, 0);
+
+          expect((await aggregate(store, stored, [{ name: "total", op: "sum", field: "totalCents" }])).groups[0]?.total).toBe(
+            String(total),
+          );
+        }
+      });
+
       it("throws not_found for a missing collection or a stale revision and does not read the replacement", async () => {
         const first = await collection(store, "orders", { totalCents: "integer" });
 

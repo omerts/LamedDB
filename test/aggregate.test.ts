@@ -166,6 +166,38 @@ describe("aggregate query", () => {
       });
     });
 
+    it("treats the string null as that string and JSON null as missing", async () => {
+      const orders = db.collection("orders");
+
+      await orders.put("word", { status: "null", totalCents: 1 });
+      await orders.put("empty", { status: null, totalCents: 2 });
+      await orders.put("gone", { totalCents: 4 });
+
+      const literal = await post({
+        where: { status: "null" },
+        aggregates: { n: { op: "count" }, total: { op: "sum", field: "totalCents" } },
+      });
+      const missing = await post({
+        where: { status: null },
+        aggregates: { n: { op: "count" }, total: { op: "sum", field: "totalCents" } },
+      });
+      const both = await post({
+        where: { status: { in: ["null", null] } },
+        aggregates: { n: { op: "count" } },
+      });
+      const throughSdk = await orders.aggregate({
+        where: { status: "null" },
+        aggregates: { n: { op: "count" } },
+      });
+
+      expect(literal.body.groups[0]).toEqual({ key: {}, n: "1", total: "1" });
+      expect(missing.body.groups[0]).toEqual({ key: {}, n: "2", total: "6" });
+      expect(both.body.groups[0]).toEqual({ key: {}, n: "3" });
+      expect(throughSdk.groups).toEqual([{ key: {}, n: "1" }]);
+      expect((await post({ where: { totalCents: "null" }, aggregates: { n: { op: "count" } } })).status).toBe(400);
+      expect((await post({ where: { totalCents: null }, aggregates: { n: { op: "count" } } })).body.groups[0].n).toBe("0");
+    });
+
     it("accepts null, in, and prefix in where the same way list filters do", async () => {
       await seed(sample);
 

@@ -59,13 +59,16 @@ export function knownQueryFieldList(collection: CollectionState): string {
 /**
  * Parse a filter object from a list query or an aggregate `where`.
  * `parameter` is the name the caller used, so the error points at `filter` or `where`.
+ * List query strings use the text `"null"` as the null sentinel. Pass `literalNullString`
+ * for JSON, where that text is the string and JSON `null` is the sentinel.
  */
 export function parseRecordFilters(
   value: unknown,
   collection: CollectionState,
   parameter: "filter" | "where" = "filter",
+  literalNullString = false,
 ): RecordFilter[] {
-  return parseFilters(value, collection, parameter);
+  return parseFilters(value, collection, parameter, literalNullString);
 }
 
 /** The cursor for the page that ended at `last`. The sort value is stored so a deleted record cannot lose the place. */
@@ -169,6 +172,7 @@ function parseFilters(
   value: unknown,
   collection: CollectionState,
   parameter: "filter" | "where" = "filter",
+  literalNullString = false,
 ): RecordFilter[] {
   if (value === undefined) {
     return [];
@@ -229,7 +233,11 @@ function parseFilters(
     }
 
     seen.add(key);
-    filters.push({ field: resolved.field, op, value: parseFilterValue(clause.raw, op, resolved, shown, parameter) });
+    filters.push({
+      field: resolved.field,
+      op,
+      value: parseFilterValue(clause.raw, op, resolved, shown, parameter, literalNullString),
+    });
   }
 
   return filters;
@@ -241,7 +249,24 @@ function parseFilterValue(
   resolved: ResolvedField,
   shown: string,
   parameter: "filter" | "where",
+  literalNullString: boolean,
 ): JsonValue | readonly JsonValue[] {
+  if (literalNullString && op === "in" && Array.isArray(raw)) {
+    return parseJsonInList(raw, resolved, shown, parameter);
+  }
+
+  if (literalNullString && raw === null) {
+    if (op === "prefix") {
+      throw invalid(`Filter ${shown} needs a non-empty string prefix.`, parameter);
+    }
+
+    if (op !== "eq" && op !== "ne") {
+      throw invalid(`Operator "${op}" cannot compare with null (filter ${shown}).`, parameter);
+    }
+
+    return null;
+  }
+
   const text = typeof raw === "number" && Number.isSafeInteger(raw) ? String(raw) : raw;
 
   if (typeof text !== "string") {
@@ -267,10 +292,10 @@ function parseFilterValue(
       throw invalid(`Filter ${shown} needs 1 to ${LIMITS.maxInValues} comma-separated values (an empty value is one empty string).`, parameter);
     }
 
-    return parts.map((part) => parseScalar(part, resolved, shown, parameter));
+    return parts.map((part) => parseScalar(part, resolved, shown, parameter, literalNullString));
   }
 
-  const value = parseScalar(text, resolved, shown, parameter);
+  const value = parseScalar(text, resolved, shown, parameter, literalNullString);
 
   if (value === null && op !== "eq" && op !== "ne") {
     throw invalid(`Operator "${op}" cannot compare with null (filter ${shown}).`, parameter);
@@ -279,8 +304,45 @@ function parseFilterValue(
   return value;
 }
 
-function parseScalar(text: string, resolved: ResolvedField, shown: string, parameter: "filter" | "where"): JsonValue {
-  if (text === "null") {
+function parseJsonInList(
+  values: readonly unknown[],
+  resolved: ResolvedField,
+  shown: string,
+  parameter: "filter" | "where",
+): JsonValue[] {
+  if (values.length < 1 || values.length > LIMITS.maxInValues) {
+    throw invalid(`Filter ${shown} needs 1 to ${LIMITS.maxInValues} values.`, parameter);
+  }
+
+  return values.map((item) => {
+    if (item === null) {
+      return null;
+    }
+
+    if (typeof item === "number" && Number.isSafeInteger(item)) {
+      return parseScalar(String(item), resolved, shown, parameter, true);
+    }
+
+    if (typeof item !== "string") {
+      throw invalid(`Filter ${shown} needs a string, a safe integer, or null.`, parameter);
+    }
+
+    if (item.includes(",")) {
+      throw invalid(`Filter ${shown} cannot contain a comma.`, parameter);
+    }
+
+    return parseScalar(item, resolved, shown, parameter, true);
+  });
+}
+
+function parseScalar(
+  text: string,
+  resolved: ResolvedField,
+  shown: string,
+  parameter: "filter" | "where",
+  literalNullString: boolean,
+): JsonValue {
+  if (!literalNullString && text === "null") {
     return null;
   }
 
