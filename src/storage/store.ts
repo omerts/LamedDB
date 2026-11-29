@@ -71,10 +71,16 @@ export interface PutRecordResult {
   record: RecordEnvelope;
 }
 
-/** Options for one record delete. Unknown fields are rejected by `parseDeleteOptions`. */
+/** Options for one record delete. Unknown fields are rejected by the store parser. */
 export interface DeleteRecordOptions {
   /** When set, delete only if the stored version equals this value. */
   ifVersion?: number;
+  /**
+   * The `revision` from the `getCollection` result this delete was checked against.
+   * When set, the delete fails if that name now refers to a different collection.
+   * Direct store callers may omit it.
+   */
+  collectionRevision?: number;
 }
 
 /**
@@ -99,10 +105,12 @@ export interface DeleteRecordOptions {
  * delete must not be split by a yield. A matching version removes the record.
  * A stale version, or `ifVersion` when the id is missing, throws
  * precondition_failed and deletes nothing. Without `ifVersion`, a missing id
- * returns false. It must not drop idempotency keys. A retry of the original
- * put still returns that result and does not recreate the record. A missing
- * collection throws not_found. The next put of a deleted id continues at last
- * version + 1.
+ * returns false. When `collectionRevision` is set, that same call rejects the
+ * delete if it is not the revision currently stored for the name, before the
+ * record is removed. A caller that omits `collectionRevision` skips that check.
+ * It must not drop idempotency keys. A retry of the original put still returns
+ * that result and does not recreate the record. A missing collection throws
+ * not_found. The next put of a deleted id continues at last version + 1.
  * `deleteCollection` removes the collection, its records, its version counters,
  * and its idempotency keys, and only those. A missing collection returns false.
  * `listRecords` returns the matching records in the sort order (the sort field,

@@ -726,6 +726,13 @@ describe("collections API", () => {
       status: 400,
       message: 'Unknown delete option "ttl".',
     });
+    await expect(
+      watched.collection("orders").delete("ord_123", { collectionRevision: 1 } as DeleteOptions),
+    ).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: 'Unknown delete option "collectionRevision".',
+    });
     await expect(watched.collection("orders").delete("ord_123", hidden)).rejects.toMatchObject({
       code: "invalid_argument",
       status: 400,

@@ -90,8 +90,25 @@ export function parseIdempotencyKey(key: unknown): string {
   return key;
 }
 
-/** Runtime check for delete options. Unknown options are rejected, not ignored. */
+/** Runtime check for delete options a client may send. Unknown options are rejected, not ignored. */
 export function parseDeleteOptions(options: unknown): { ifVersion?: number } {
+  const parsed = parseDeleteRecordOptions(options, false);
+
+  if (parsed.ifVersion === undefined) {
+    return {};
+  }
+
+  return { ifVersion: parsed.ifVersion };
+}
+
+/**
+ * Runtime check for options passed to `Store.deleteRecord`.
+ * `collectionRevision` is set by the service from its collection read. A client cannot send it.
+ */
+export function parseDeleteRecordOptions(
+  options: unknown,
+  allowCollectionRevision = true,
+): { ifVersion?: number; collectionRevision?: number } {
   if (options === undefined) {
     return {};
   }
@@ -101,18 +118,18 @@ export function parseDeleteOptions(options: unknown): { ifVersion?: number } {
   }
 
   for (const key of Reflect.ownKeys(options)) {
-    if (key !== "ifVersion") {
+    if (key !== "ifVersion" && !(allowCollectionRevision && key === "collectionRevision")) {
       throw new LamedError("invalid_argument", `Unknown delete option "${optionKeyName(key)}".`);
     }
   }
 
   const ifVersion = parseIfVersion(options.ifVersion);
+  const collectionRevision = allowCollectionRevision ? parseCollectionRevision(options.collectionRevision) : undefined;
 
-  if (ifVersion === undefined) {
-    return {};
-  }
-
-  return { ifVersion };
+  return {
+    ...(ifVersion !== undefined ? { ifVersion } : {}),
+    ...(collectionRevision !== undefined ? { collectionRevision } : {}),
+  };
 }
 
 /** Runtime check for put options. Unknown options are rejected, not ignored. */
@@ -454,6 +471,18 @@ function strictInteger(value: string): number | undefined {
   }
 
   return parsed;
+}
+
+function parseCollectionRevision(value: unknown): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new LamedError("invalid_argument", "Collection revision must be a non-negative safe integer.");
+  }
+
+  return value;
 }
 
 function parseIfVersion(value: unknown): number | undefined {

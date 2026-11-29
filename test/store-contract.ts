@@ -574,6 +574,27 @@ export function runStoreContract(
         expect(await store.getRecord("orders", "a")).toEqual(recreated.record);
       });
 
+      it("rejects a delete aimed at a collection revision that is no longer current", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const created = await put(store, orders, "a", { status: "open" });
+
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: 1, collectionRevision: orders.revision + 1 }),
+        ).rejects.toMatchObject(rejection("not_found"));
+        await expect(
+          store.deleteRecord("orders", "a", { collectionRevision: orders.revision + 1 }),
+        ).rejects.toMatchObject(rejection("not_found"));
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: 1, collectionRevision: Number.NaN }),
+        ).rejects.toMatchObject(rejection("invalid_argument"));
+        expect(await store.getRecord("orders", "a")).toEqual(created.record);
+
+        expect(
+          await store.deleteRecord("orders", "a", { ifVersion: 1, collectionRevision: orders.revision }),
+        ).toBe(true);
+        expect(await store.getRecord("orders", "a")).toBeNull();
+      });
+
       it("rejects a bad ifVersion or an unknown delete option and deletes nothing", async () => {
         const orders = await collection(store, "orders", { status: "string" });
         const created = await put(store, orders, "a", { status: "open" });

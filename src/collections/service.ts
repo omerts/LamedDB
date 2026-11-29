@@ -139,10 +139,12 @@ export class CollectionService {
     const recordId = parseRecordId(id);
 
     const route = this.open("deleteRecord", collectionName, ["getCollection"]);
+    const collection = await this.requireCollection(route, collectionName);
 
-    await this.requireCollection(route, collectionName);
-
-    const deleted = await requireMethod(route, "deleteRecord")(collectionName, recordId, deleteOptions);
+    const deleted = await requireMethod(route, "deleteRecord")(collectionName, recordId, {
+      ...deleteOptions,
+      collectionRevision: collection.revision,
+    });
 
     if (!deleted) {
       throw new LamedError(

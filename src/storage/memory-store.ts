@@ -7,7 +7,7 @@ import type {
   JsonObject,
   RecordEnvelope,
 } from "../types.js";
-import { assertNoEmbeddedNul, parseDeleteOptions, parseMemoryStoreOptions } from "../validate.js";
+import { assertNoEmbeddedNul, parseDeleteRecordOptions, parseMemoryStoreOptions } from "../validate.js";
 import {
   recordForDelete,
   type AggregateRecordsInput,
@@ -257,11 +257,11 @@ export class MemoryStore implements Store {
   }
 
   async deleteRecord(collection: string, id: string, options?: DeleteRecordOptions): Promise<boolean> {
-    const ifVersion = parseDeleteOptions(options).ifVersion;
+    const parsed = parseDeleteRecordOptions(options);
 
-    // removeRecord does not await, so the version check and the delete finish
-    // before another caller can enter. A stale If-Match cannot remove a newer put.
-    return this.removeRecord(collection, id, ifVersion);
+    // removeRecord does not await, so the revision check, the version check,
+    // and the delete finish before another caller can enter.
+    return this.removeRecord(collection, id, parsed);
   }
 
   /**
@@ -312,16 +312,27 @@ export class MemoryStore implements Store {
   }
 
   /**
-   * Synchronous on purpose. An await between the version check and the map
-   * delete would let a put land and then be removed by a stale If-Match.
+   * Synchronous on purpose. An await between the revision check, the version
+   * check, and the map delete would let a replacement collection or a newer
+   * put be removed by a stale If-Match.
    */
-  private removeRecord(collection: string, id: string, ifVersion: number | undefined): boolean {
-    if (!this.collections.has(collection)) {
-      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+  private removeRecord(
+    collectionName: string,
+    id: string,
+    options: { ifVersion?: number; collectionRevision?: number },
+  ): boolean {
+    const collection = this.collections.get(collectionName);
+
+    if (!collection) {
+      throw new LamedError("not_found", `Collection "${collectionName}" does not exist.`);
     }
 
-    const records = this.records.get(collection);
-    const target = recordForDelete(collection, id, records?.get(id), ifVersion);
+    if (options.collectionRevision !== undefined && collection.revision !== options.collectionRevision) {
+      throw new LamedError("not_found", `Collection "${collectionName}" was replaced before the write.`);
+    }
+
+    const records = this.records.get(collectionName);
+    const target = recordForDelete(collectionName, id, records?.get(id), options.ifVersion);
 
     if (target === undefined || records === undefined) {
       return false;
