@@ -1,10 +1,19 @@
 import { Router, routerForStore, type ResolvedRoute } from "../engine/router.js";
 import type { EngineOperation, EngineStore } from "../engine/registry.js";
 import { LamedError } from "../errors.js";
+import { parseAggregateBody, parseAggregateQuery } from "./aggregate-query.js";
 import { encodeCursor, parseListQuery } from "./list-query.js";
 import { fieldValue } from "../storage/query.js";
 import type { CollectionState, IdempotentPut, Store } from "../storage/store.js";
-import type { CollectionInfo, JsonObject, JsonValue, ListResult, PutOptions, RecordEnvelope } from "../types.js";
+import type {
+  AggregateResult,
+  CollectionInfo,
+  JsonObject,
+  JsonValue,
+  ListResult,
+  PutOptions,
+  RecordEnvelope,
+} from "../types.js";
 import {
   isPlainObject,
   parseAliasDeclarations,
@@ -169,6 +178,27 @@ export class CollectionService {
           ? encodeCursor(collection, query, { id: last.id, value: fieldValue(last, query.sort.field) ?? null })
           : null,
     };
+  }
+
+  /**
+   * One group of totals. `query` is the wire body: optional `where` (the list filter
+   * object) and `aggregates`. The scan is one store call, so it sees one snapshot.
+   */
+  async aggregateRecords(name: string, query?: unknown): Promise<AggregateResult> {
+    const collectionName = parseCollectionName(name);
+
+    parseAggregateBody(query);
+
+    const route = this.open("aggregateRecords", collectionName, ["getCollection"]);
+    const collection = await this.requireCollection(route, collectionName);
+    const parsed = parseAggregateQuery(query, collection);
+
+    return requireMethod(route, "aggregateRecords")({
+      collection: collectionName,
+      collectionRevision: collection.revision,
+      filters: parsed.filters,
+      aggregates: parsed.aggregates,
+    });
   }
 
   private open(

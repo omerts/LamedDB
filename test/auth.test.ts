@@ -581,6 +581,7 @@ function explodingStore(): Store {
     getRecord: async () => fail(),
     deleteRecord: async () => fail(),
     listRecords: async () => fail(),
+    aggregateRecords: async () => fail(),
   };
 }
 

@@ -4,8 +4,10 @@ import type { PoolClient, QueryResultRow } from "pg";
 import { LamedError } from "../errors.js";
 import type { AliasMap, CollectionInfo, FieldMap, FieldType, JsonObject, RecordEnvelope } from "../types.js";
 import { assertNoEmbeddedNul, parsePostgresStoreOptions } from "../validate.js";
-import { compareRecords, isAfter, matchesFilters } from "./query.js";
+import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
 import type {
+  AggregateRecordsInput,
+  AggregateRecordsResult,
   CollectionState,
   IdempotentPut,
   ListRecordsInput,
@@ -441,45 +443,8 @@ export class PostgresStore implements Store {
   }
 
   async listRecords(input: ListRecordsInput): Promise<ListRecordsResult> {
-    const rows = await this.rowsFromPool<{
-      revision: string;
-      id: string | null;
-      version: string | null;
-      data: unknown;
-    }>(
-      `SELECT c.revision::text AS revision, r.id AS id, r.version::text AS version, r.data AS data
-       FROM ${this.collections} AS c
-       LEFT JOIN ${this.records} AS r ON r.collection = c.name
-       WHERE c.name = $1`,
-      [input.collection],
-    );
-    const first = rows[0];
-
-    if (first === undefined) {
-      throw new LamedError("not_found", `Collection "${input.collection}" does not exist.`);
-    }
-
-    if (readInteger(first.revision, "revision") !== input.collectionRevision) {
-      throw new LamedError("not_found", `Collection "${input.collection}" does not exist.`);
-    }
-
-    const matching: RecordEnvelope[] = [];
-
-    for (const row of rows) {
-      if (typeof row.id !== "string" || row.version === null) {
-        continue;
-      }
-
-      const record: RecordEnvelope = {
-        id: row.id,
-        version: readInteger(row.version, "version"),
-        data: readJsonObject(row.data),
-      };
-
-      if (matchesFilters(record, input.filters)) {
-        matching.push(record);
-      }
-    }
+    const records = await this.readCollectionSnapshot(input.collection, input.collectionRevision);
+    const matching = records.filter((record) => matchesFilters(record, input.filters));
 
     matching.sort((left, right) => compareRecords(left, right, input.sort));
 
@@ -491,6 +456,56 @@ export class PostgresStore implements Store {
       records: remaining.slice(0, input.limit).map(cloneRecord),
       hasMore: remaining.length > input.limit,
     };
+  }
+
+  /**
+   * One SELECT, then the totals. Nothing is awaited between that snapshot and the result.
+   */
+  async aggregateRecords(input: AggregateRecordsInput): Promise<AggregateRecordsResult> {
+    const records = await this.readCollectionSnapshot(input.collection, input.collectionRevision);
+
+    return { groups: [computeAggregates(records, input.filters, input.aggregates)] };
+  }
+
+  /** Every record of one collection revision, from a single statement snapshot. */
+  private async readCollectionSnapshot(collection: string, collectionRevision: number): Promise<RecordEnvelope[]> {
+    const rows = await this.rowsFromPool<{
+      revision: string;
+      id: string | null;
+      version: string | null;
+      data: unknown;
+    }>(
+      `SELECT c.revision::text AS revision, r.id AS id, r.version::text AS version, r.data AS data
+       FROM ${this.collections} AS c
+       LEFT JOIN ${this.records} AS r ON r.collection = c.name
+       WHERE c.name = $1`,
+      [collection],
+    );
+    const first = rows[0];
+
+    if (first === undefined) {
+      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+    }
+
+    if (readInteger(first.revision, "revision") !== collectionRevision) {
+      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+    }
+
+    const records: RecordEnvelope[] = [];
+
+    for (const row of rows) {
+      if (typeof row.id !== "string" || row.version === null) {
+        continue;
+      }
+
+      records.push({
+        id: row.id,
+        version: readInteger(row.version, "version"),
+        data: readJsonObject(row.data),
+      });
+    }
+
+    return records;
   }
 
   /** Committed changes for one collection, oldest first. A missing collection is `not_found`. */

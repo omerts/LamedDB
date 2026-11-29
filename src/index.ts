@@ -41,6 +41,11 @@ export { PostgresStore } from "./storage/postgres-store.js";
 export type { PostgresStoreOptions, StoredChange } from "./storage/postgres-store.js";
 export type { Store } from "./storage/store.js";
 export type {
+  AggregateCall,
+  AggregateGroup,
+  AggregateOp,
+  AggregateOptions,
+  AggregateResult,
   CollectionInfo,
   CollectionSpec,
   FieldMap,

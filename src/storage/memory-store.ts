@@ -9,6 +9,8 @@ import type {
 } from "../types.js";
 import { assertNoEmbeddedNul, parseMemoryStoreOptions } from "../validate.js";
 import type {
+  AggregateRecordsInput,
+  AggregateRecordsResult,
   CollectionState,
   IdempotentPut,
   ListRecordsInput,
@@ -17,7 +19,7 @@ import type {
   PutRecordResult,
   Store,
 } from "./store.js";
-import { compareRecords, isAfter, matchesFilters } from "./query.js";
+import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
 
 interface StoredRecord {
   id: string;
@@ -292,6 +294,22 @@ export class MemoryStore implements Store {
       records: remaining.slice(0, input.limit).map(cloneRecord),
       hasMore: remaining.length > input.limit,
     };
+  }
+
+  /**
+   * Synchronous after the revision check, so the scan and the totals are one snapshot.
+   * There is no await between the scan and the result.
+   */
+  async aggregateRecords(input: AggregateRecordsInput): Promise<AggregateRecordsResult> {
+    const collection = this.collections.get(input.collection);
+
+    if (!collection || collection.revision !== input.collectionRevision) {
+      throw new LamedError("not_found", `Collection "${input.collection}" does not exist.`);
+    }
+
+    const records = [...(this.records.get(input.collection)?.values() ?? [])];
+
+    return { groups: [computeAggregates(records, input.filters, input.aggregates)] };
   }
 
   private bucket<T>(map: Map<string, Map<string, T>>, collection: string): Map<string, T> {

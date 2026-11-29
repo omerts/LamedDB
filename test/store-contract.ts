@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { LamedError } from "../src/errors.js";
 import { fieldValue } from "../src/storage/query.js";
 import type {
+  AggregateRecordsResult,
   CollectionState,
   ListRecordsInput,
   ListRecordsResult,
@@ -11,7 +12,7 @@ import type {
   Store,
 } from "../src/storage/store.js";
 import type { AliasMap, ErrorCode, FieldMap, FieldType, JsonObject, JsonValue, RecordEnvelope } from "../src/index.js";
-import type { ListPosition, RecordFilter, RecordSort } from "../src/storage/query.js";
+import type { AggregateSpec, ListPosition, RecordFilter, RecordSort } from "../src/storage/query.js";
 
 /**
  * Knobs the contract moves while it checks expiry and the key cap.
@@ -771,6 +772,178 @@ export function runStoreContract(
       });
     });
 
+    describe("aggregateRecords", () => {
+      const totals: readonly AggregateSpec[] = [
+        { name: "n", op: "count" },
+        { name: "total", op: "sum", field: "totalCents" },
+        { name: "low", op: "min", field: "totalCents" },
+        { name: "high", op: "max", field: "totalCents" },
+        { name: "firstLabel", op: "min", field: "label" },
+        { name: "lastLabel", op: "max", field: "label" },
+        { name: "earliest", op: "min", field: "createdAt" },
+        { name: "latest", op: "max", field: "createdAt" },
+      ];
+
+      it("matches a brute-force total when values are missing or null", async () => {
+        const orders = await collection(store, "orders", {
+          status: "string",
+          totalCents: "integer",
+          label: "string",
+          createdAt: "timestamp",
+        });
+        const rows: { id: string; data: JsonObject; match: boolean }[] = [
+          { id: "a", match: true, data: { status: "paid", totalCents: 10, label: "b", createdAt: "2026-11-01T00:00:00.000Z" } },
+          { id: "b", match: true, data: { status: "paid", totalCents: null, label: null, createdAt: "2026-11-03T00:00:00.000Z" } },
+          { id: "c", match: true, data: { status: "paid", label: "a", createdAt: null } },
+          { id: "d", match: false, data: { status: "open", totalCents: 100, label: "c", createdAt: "2026-11-02T00:00:00.000Z" } },
+          { id: "e", match: true, data: { status: "paid", totalCents: 0, label: "a" } },
+          { id: "f", match: true, data: { status: "paid", totalCents: -4, label: "d", createdAt: "2026-11-02T00:00:00.000Z" } },
+        ];
+
+        for (const row of rows) {
+          await put(store, orders, row.id, row.data);
+        }
+
+        const result = await aggregate(store, orders, totals, [{ field: "status", op: "eq", value: "paid" }]);
+        const group = result.groups[0];
+
+        expect(result.groups).toHaveLength(1);
+        expect(group).toEqual({ key: {}, ...brute(rows) });
+        expect(typeof group?.n).toBe("string");
+        expect(typeof group?.total).toBe("string");
+        expect(typeof group?.low).toBe("number");
+      });
+
+      it("returns count 0 and null for sum, min, and max when nothing matches", async () => {
+        const orders = await collection(store, "orders", ORDER_FIELDS);
+
+        await put(store, orders, "a", { status: "open", totalCents: 5, createdAt: "2026-11-01T00:00:00.000Z" });
+
+        const empty = await aggregate(store, orders, [
+          { name: "n", op: "count" },
+          { name: "total", op: "sum", field: "totalCents" },
+          { name: "low", op: "min", field: "totalCents" },
+          { name: "high", op: "max", field: "createdAt" },
+        ], [{ field: "status", op: "eq", value: "held" }]);
+
+        expect(empty).toEqual({
+          groups: [{ key: {}, n: "0", total: null, low: null, high: null }],
+        });
+
+        const vacant = await collection(store, "tickets", ORDER_FIELDS);
+
+        expect(
+          await aggregate(store, vacant, [
+            { name: "n", op: "count" },
+            { name: "total", op: "sum", field: "totalCents" },
+          ]),
+        ).toEqual({ groups: [{ key: {}, n: "0", total: null }] });
+      });
+
+      it("sums zeros and ignores an all-null field without turning it into zero", async () => {
+        const orders = await collection(store, "orders", ORDER_FIELDS);
+
+        await put(store, orders, "a", { status: "open", totalCents: 0 });
+        await put(store, orders, "b", { status: "open", totalCents: null });
+
+        expect(
+          await aggregate(store, orders, [
+            { name: "n", op: "count" },
+            { name: "total", op: "sum", field: "totalCents" },
+          ]),
+        ).toEqual({ groups: [{ key: {}, n: "2", total: "0" }] });
+
+        await put(store, orders, "a", { status: "open", totalCents: null });
+
+        expect(
+          await aggregate(store, orders, [
+            { name: "n", op: "count" },
+            { name: "total", op: "sum", field: "totalCents" },
+            { name: "low", op: "min", field: "totalCents" },
+          ]),
+        ).toEqual({ groups: [{ key: {}, n: "2", total: null, low: null }] });
+      });
+
+      it("rejects a sum outside the safe integer range and leaves the records in place", async () => {
+        const orders = await collection(store, "orders", { totalCents: "integer" });
+        const huge = Number.MAX_SAFE_INTEGER;
+
+        await put(store, orders, "a", { totalCents: huge });
+        expect(
+          await aggregate(store, orders, [{ name: "total", op: "sum", field: "totalCents" }]),
+        ).toEqual({ groups: [{ key: {}, total: String(huge) }] });
+
+        await put(store, orders, "b", { totalCents: 0 });
+        expect((await aggregate(store, orders, [{ name: "total", op: "sum", field: "totalCents" }])).groups[0]?.total).toBe(
+          String(huge),
+        );
+
+        await put(store, orders, "b", { totalCents: -1 });
+        expect((await aggregate(store, orders, [{ name: "total", op: "sum", field: "totalCents" }])).groups[0]?.total).toBe(
+          String(huge - 1),
+        );
+
+        await put(store, orders, "b", { totalCents: 1 });
+        await expect(
+          aggregate(store, orders, [{ name: "total", op: "sum", field: "totalCents" }]),
+        ).rejects.toMatchObject({
+          ...rejection("invalid_argument"),
+          message: 'Sum "total" is outside the safe integer range.',
+        });
+        expect(await store.getRecord("orders", "a")).toMatchObject({ data: { totalCents: huge } });
+        expect(await store.getRecord("orders", "b")).toMatchObject({ data: { totalCents: 1 } });
+
+        await put(store, orders, "a", { totalCents: Number.MIN_SAFE_INTEGER });
+        await put(store, orders, "b", { totalCents: -1 });
+        await expect(
+          aggregate(store, orders, [{ name: "total", op: "sum", field: "totalCents" }]),
+        ).rejects.toMatchObject(rejection("invalid_argument"));
+      });
+
+      it("sums a safe final total even when one order passes through an out-of-range partial sum", async () => {
+        const huge = Number.MAX_SAFE_INTEGER;
+        const tiny = Number.MIN_SAFE_INTEGER;
+        const orders: readonly (readonly [string, readonly (readonly [string, number])[]])[] = [
+          ["highFirst", [["a", huge], ["b", 1], ["c", -2]]],
+          ["highMiddle", [["a", 1], ["b", huge], ["c", -2]]],
+          ["highLast", [["a", -2], ["b", 1], ["c", huge]]],
+          ["lowFirst", [["a", tiny], ["b", -1], ["c", 2]]],
+        ];
+
+        for (const [name, rows] of orders) {
+          const stored = await collection(store, name, { totalCents: "integer" });
+
+          for (const [id, totalCents] of rows) {
+            await put(store, stored, id, { totalCents });
+          }
+
+          const total = rows.reduce((sum, [, value]) => sum + value, 0);
+
+          expect((await aggregate(store, stored, [{ name: "total", op: "sum", field: "totalCents" }])).groups[0]?.total).toBe(
+            String(total),
+          );
+        }
+      });
+
+      it("throws not_found for a missing collection or a stale revision and does not read the replacement", async () => {
+        const first = await collection(store, "orders", { totalCents: "integer" });
+
+        await put(store, first, "old", { totalCents: 4 });
+        expect(await store.deleteCollection("orders")).toBe(true);
+        await expect(aggregate(store, first, [{ name: "n", op: "count" }])).rejects.toMatchObject(rejection("not_found"));
+
+        const second = await collection(store, "orders", { totalCents: "integer" });
+
+        await put(store, second, "new", { totalCents: 9 });
+        await expect(aggregate(store, first, [{ name: "total", op: "sum", field: "totalCents" }])).rejects.toMatchObject(
+          rejection("not_found"),
+        );
+        expect(await aggregate(store, second, [{ name: "total", op: "sum", field: "totalCents" }])).toEqual({
+          groups: [{ key: {}, total: "9" }],
+        });
+      });
+    });
+
     describe("idempotency", () => {
       it("replays the original result and does not write again", async () => {
         const orders = await collection(store, "orders", { status: "string" });
@@ -1234,6 +1407,64 @@ function position(record: RecordEnvelope, sort: RecordSort): ListPosition {
 
 function ids(page: ListRecordsResult): string[] {
   return page.records.map((record) => record.id);
+}
+
+function aggregate(
+  store: Store,
+  stored: CollectionState,
+  aggregates: readonly AggregateSpec[],
+  filters: readonly RecordFilter[] = [],
+): Promise<AggregateRecordsResult> {
+  return store.aggregateRecords({
+    collection: stored.name,
+    collectionRevision: stored.revision,
+    filters,
+    aggregates,
+  });
+}
+
+function brute(rows: readonly { match: boolean; data: JsonObject }[]): Record<string, JsonValue> {
+  const matched = rows.filter((row) => row.match);
+  const numbers = matched
+    .map((row) => own(row.data, "totalCents"))
+    .filter((value): value is number => typeof value === "number");
+  const labels = matched
+    .map((row) => own(row.data, "label"))
+    .filter((value): value is string => typeof value === "string");
+  const times = matched
+    .map((row) => own(row.data, "createdAt"))
+    .filter((value): value is string => typeof value === "string");
+
+  return {
+    n: String(matched.length),
+    total: numbers.length === 0 ? null : String(numbers.reduce((sum, value) => sum + value, 0)),
+    low: extreme(numbers, "min"),
+    high: extreme(numbers, "max"),
+    firstLabel: extreme(labels, "min"),
+    lastLabel: extreme(labels, "max"),
+    earliest: extreme(times, "min"),
+    latest: extreme(times, "max"),
+  };
+}
+
+function own(data: JsonObject, field: string): JsonValue | undefined {
+  return Object.prototype.hasOwnProperty.call(data, field) ? data[field] : undefined;
+}
+
+function extreme(values: readonly (string | number)[], direction: "min" | "max"): string | number | null {
+  const first = values[0];
+
+  if (first === undefined) {
+    return null;
+  }
+
+  return values.reduce((best, value) => {
+    if (direction === "min") {
+      return value < best ? value : best;
+    }
+
+    return value > best ? value : best;
+  }, first);
 }
 
 async function walk(

@@ -1,4 +1,5 @@
-import type { FilterOperator, JsonObject, JsonValue, RecordEnvelope } from "../types.js";
+import { LamedError } from "../errors.js";
+import type { AggregateGroup, AggregateOp, FilterOperator, JsonObject, JsonValue, RecordEnvelope } from "../types.js";
 
 /** A clause after the service has resolved aliases and parsed the value by the field's type. */
 export interface RecordFilter {
@@ -100,6 +101,172 @@ export function compareRecords(a: RecordEnvelope, b: RecordEnvelope, sort: Recor
   }
 
   return compareScalar(a.id, b.id);
+}
+
+/** A named aggregate after aliases are resolved. `field` is a declared field or `id`. */
+export interface AggregateSpec {
+  name: string;
+  op: AggregateOp;
+  field?: string;
+}
+
+/**
+ * Totals for the records that match every filter.
+ * `count` counts matches. `sum`, `min`, and `max` skip missing and null values
+ * and are null when none remain. Counts and sums are decimal strings.
+ * A sum or count that would leave the safe-integer range throws `invalid_argument`.
+ * The function does not yield: the caller has already taken its snapshot.
+ */
+export function computeAggregates(
+  records: readonly RecordEnvelope[],
+  filters: readonly RecordFilter[],
+  aggregates: readonly AggregateSpec[],
+): AggregateGroup {
+  const states = aggregates.map(accumulator);
+
+  for (const record of records) {
+    if (!matchesFilters(record, filters)) {
+      continue;
+    }
+
+    for (const state of states) {
+      state.add(record);
+    }
+  }
+
+  const group: AggregateGroup = { key: {} };
+
+  for (const state of states) {
+    defineOwn(group, state.name, state.finish());
+  }
+
+  return group;
+}
+
+interface Accumulator {
+  name: string;
+  add(record: RecordEnvelope): void;
+  finish(): JsonValue;
+}
+
+function accumulator(spec: AggregateSpec): Accumulator {
+  if (spec.op === "count") {
+    let count = 0;
+
+    return {
+      name: spec.name,
+      add() {
+        count = addSafeInteger(count, 1, `Count "${spec.name}"`);
+      },
+      finish() {
+        return String(count);
+      },
+    };
+  }
+
+  const field = spec.field;
+
+  if (field === undefined) {
+    throw new LamedError("internal", "Aggregate is missing a field.");
+  }
+
+  if (spec.op === "sum") {
+    let sum = 0n;
+    let seen = false;
+
+    return {
+      name: spec.name,
+      add(record) {
+        const value = integerValue(record, field);
+
+        if (value === undefined) {
+          return;
+        }
+
+        seen = true;
+        sum += BigInt(value);
+      },
+      finish() {
+        if (!seen) {
+          return null;
+        }
+
+        const min = BigInt(Number.MIN_SAFE_INTEGER);
+        const max = BigInt(Number.MAX_SAFE_INTEGER);
+
+        if (sum < min || sum > max) {
+          throw new LamedError("invalid_argument", `Sum "${spec.name}" is outside the safe integer range.`);
+        }
+
+        return sum.toString();
+      },
+    };
+  }
+
+  let best: string | number | undefined;
+
+  return {
+    name: spec.name,
+    add(record) {
+      const value = orderedValue(record, field);
+
+      if (value === undefined) {
+        return;
+      }
+
+      if (best === undefined || (spec.op === "min" ? compareScalar(value, best) < 0 : compareScalar(value, best) > 0)) {
+        best = value;
+      }
+    },
+    finish() {
+      return best === undefined ? null : best;
+    },
+  };
+}
+
+function integerValue(record: RecordEnvelope, field: string): number | undefined {
+  const raw = fieldValue(record, field);
+
+  if (typeof raw === "number" && Number.isSafeInteger(raw)) {
+    return raw;
+  }
+
+  return undefined;
+}
+
+function orderedValue(record: RecordEnvelope, field: string): string | number | undefined {
+  const raw = fieldValue(record, field);
+
+  if (typeof raw === "number" && Number.isSafeInteger(raw)) {
+    return raw;
+  }
+
+  if (typeof raw === "string") {
+    return raw;
+  }
+
+  return undefined;
+}
+
+function addSafeInteger(left: number, right: number, label: string): number {
+  const overflows =
+    (right > 0 && left > Number.MAX_SAFE_INTEGER - right) ||
+    (right < 0 && left < Number.MIN_SAFE_INTEGER - right);
+
+  if (overflows) {
+    throw new LamedError("invalid_argument", `${label} is outside the safe integer range.`);
+  }
+
+  return left + right;
+}
+
+function defineOwn(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 /** True when the record comes strictly after the position in the sort order. */

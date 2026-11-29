@@ -44,6 +44,7 @@ function countingStore(): { store: EngineStore; calls: () => number } {
     getRecord: touch,
     deleteRecord: touch,
     listRecords: touch,
+    aggregateRecords: touch,
   } as EngineStore;
 
   return { store, calls: () => count };
@@ -102,6 +103,8 @@ async function runUseCase(service: CollectionService, operation: EngineOperation
       return service.deleteRecord("orders", "ord_1");
     case "listRecords":
       return service.listRecords("orders");
+    case "aggregateRecords":
+      return service.aggregateRecords("orders", { aggregates: { n: { op: "count" } } });
     default: {
       const exhaustive: never = operation;
 
@@ -295,7 +298,7 @@ describe("request router", () => {
   });
 
   it("does not call storage when a record engine omits getCollection", async () => {
-    const recordOperations = ["putRecord", "getRecord", "deleteRecord", "listRecords"] as const;
+    const recordOperations = ["putRecord", "getRecord", "deleteRecord", "listRecords", "aggregateRecords"] as const;
 
     for (const operation of recordOperations) {
       for (const hideGetCollection of [false, true]) {
@@ -312,6 +315,7 @@ describe("request router", () => {
           getRecord: touch,
           deleteRecord: touch,
           listRecords: touch,
+          aggregateRecords: touch,
           ...(hideGetCollection ? {} : { getCollection: touch }),
         } as EngineStore;
         const descriptor = memoryStoreDescriptor();
@@ -741,6 +745,7 @@ function pinOnRead(): PinFixture {
     getRecord: (collection, id) => primary.getRecord(collection, id),
     deleteRecord: (collection, id) => primary.deleteRecord(collection, id),
     listRecords: (input) => primary.listRecords(input),
+    aggregateRecords: (input) => primary.aggregateRecords(input),
   };
 
   registry.register("primary", gate, memoryStoreDescriptor());
