@@ -19,6 +19,8 @@ export const LIMITS = {
   maxCursorLength: 512,
   maxFilterClauses: 10,
   maxInValues: 20,
+  /** Most named aggregates one query may compute. */
+  maxAggregates: 10,
 } as const;
 
 const COLLECTION_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,62}$/;

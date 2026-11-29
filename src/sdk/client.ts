@@ -1,10 +1,15 @@
+import { parseAggregateBody } from "../collections/aggregate-query.js";
 import { isErrorCode, LamedError } from "../errors.js";
 import type {
+  AggregateGroup,
+  AggregateOptions,
+  AggregateResult,
   AliasMap,
   CollectionInfo,
   CollectionSpec,
   FilterScalar,
   JsonObject,
+  JsonValue,
   ListOptions,
   ListResult,
   PutOptions,
@@ -85,6 +90,11 @@ export class CollectionClient {
   /** One page of records. Pass `nextCursor` back as `cursor` for the next page. */
   list(options?: ListOptions): Promise<ListResult> {
     return listRecords(this.transport, this.name, options);
+  }
+
+  /** One group of totals over the records that match `where`. */
+  aggregate(options: AggregateOptions): Promise<AggregateResult> {
+    return aggregateRecords(this.transport, this.name, options);
   }
 }
 
@@ -289,46 +299,127 @@ function encodeListQuery(options: unknown): string {
   }
 
   if (filter !== undefined) {
-    if (!isPlainObject(filter)) {
-      throw new LamedError("invalid_argument", "filter must be an object.");
-    }
-
-    let clauses = 0;
-
-    for (const field of Object.keys(filter)) {
-      const entry = filter[field];
-
-      if (isPlainObject(entry)) {
-        if (Object.keys(entry).length === 0) {
-          throw new LamedError(
-            "invalid_argument",
-            `Filter "${preview(field)}" has no operator. Use a value, or an object such as { gte: 1 }.`,
-          );
-        }
-
-        for (const op of Object.keys(entry)) {
-          if (!FILTER_OPERATORS.includes(op)) {
-            throw new LamedError("invalid_argument", `Unknown filter operator "${preview(op)}" on "${preview(field)}".`);
-          }
-
-          clauses += 1;
-          pairs.push([`filter[${field}][${op}]`, filterText(entry[op], op, `${field}[${op}]`)]);
-        }
-      } else {
-        clauses += 1;
-        pairs.push([`filter[${field}]`, filterText(entry, "eq", field)]);
-      }
-    }
-
-    if (clauses > LIMITS.maxFilterClauses) {
-      throw new LamedError(
-        "invalid_argument",
-        `A list request can have at most ${LIMITS.maxFilterClauses} filter clauses, got ${clauses}.`,
-      );
-    }
+    pairs.push(...readFilterPairs(filter, "filter"));
   }
 
   return pairs.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
+}
+
+/** Check a list `filter` or an aggregate `where` and return its query pairs. The server checks field names. */
+function readFilterPairs(filter: unknown, parameter: "filter" | "where"): [string, string][] {
+  if (!isPlainObject(filter)) {
+    throw new LamedError("invalid_argument", `${parameter} must be an object.`);
+  }
+
+  const pairs: [string, string][] = [];
+  let clauses = 0;
+
+  for (const field of Object.keys(filter)) {
+    const entry = filter[field];
+
+    if (isPlainObject(entry)) {
+      if (Object.keys(entry).length === 0) {
+        throw new LamedError(
+          "invalid_argument",
+          `Filter "${preview(field)}" has no operator. Use a value, or an object such as { gte: 1 }.`,
+        );
+      }
+
+      for (const op of Object.keys(entry)) {
+        if (!FILTER_OPERATORS.includes(op)) {
+          throw new LamedError("invalid_argument", `Unknown filter operator "${preview(op)}" on "${preview(field)}".`);
+        }
+
+        clauses += 1;
+        pairs.push([`filter[${field}][${op}]`, filterText(entry[op], op, `${field}[${op}]`)]);
+      }
+    } else {
+      clauses += 1;
+      pairs.push([`filter[${field}]`, filterText(entry, "eq", field)]);
+    }
+  }
+
+  if (clauses > LIMITS.maxFilterClauses) {
+    const noun = parameter === "where" ? "An aggregate query" : "A list request";
+
+    throw new LamedError(
+      "invalid_argument",
+      `${noun} can have at most ${LIMITS.maxFilterClauses} filter clauses, got ${clauses}.`,
+    );
+  }
+
+  return pairs;
+}
+
+async function aggregateRecords(
+  transport: Transport,
+  collection: string,
+  options: unknown,
+): Promise<AggregateResult> {
+  parseAggregateBody(options);
+
+  if (isPlainObject(options) && options.where !== undefined) {
+    readFilterPairs(options.where, "where");
+  }
+
+  const name = parseCollectionName(collection);
+  const parsed = await requestJson(
+    transport,
+    "POST",
+    `/v1/collections/${encodeURIComponent(name)}/query`,
+    options,
+  );
+
+  return parseAggregateResult(parsed);
+}
+
+function parseAggregateResult(parsed: unknown): AggregateResult {
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.groups)) {
+    throw new LamedError("internal", "Server returned an unexpected aggregate payload.");
+  }
+
+  return {
+    groups: parsed.groups.map((group) => parseAggregateGroup(group)),
+  };
+}
+
+function parseAggregateGroup(group: unknown): AggregateGroup {
+  if (!isPlainObject(group) || !isPlainObject(group.key)) {
+    throw new LamedError("internal", "Server returned an unexpected aggregate payload.");
+  }
+
+  const copy: AggregateGroup = { key: {} };
+
+  for (const [name, value] of Object.entries(group.key)) {
+    defineOwn(copy.key, name, aggregateValue(value));
+  }
+
+  for (const [name, value] of Object.entries(group)) {
+    if (name === "key") {
+      continue;
+    }
+
+    defineOwn(copy, name, aggregateValue(value));
+  }
+
+  return copy;
+}
+
+function aggregateValue(value: unknown): JsonValue {
+  if (value === null || typeof value === "string" || typeof value === "number") {
+    return value;
+  }
+
+  throw new LamedError("internal", "Server returned an unexpected aggregate payload.");
+}
+
+function defineOwn(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 function filterText(value: unknown, op: string, label: string): string {

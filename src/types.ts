@@ -78,3 +78,28 @@ export interface ListResult {
   /** `null` on the last page. */
   nextCursor: string | null;
 }
+
+export type AggregateOp = "count" | "sum" | "min" | "max";
+
+/** One named aggregate. `count` takes no field. `sum`, `min`, and `max` name a field or alias. */
+export interface AggregateCall {
+  op: AggregateOp;
+  /** Required for `sum`, `min`, and `max`. Rejected on `count`. */
+  field?: string;
+}
+
+export interface AggregateOptions {
+  /** Same shape as `ListOptions.filter`. Omitted means every record. */
+  where?: ListOptions["filter"];
+  aggregates: Readonly<Record<string, AggregateCall>>;
+}
+
+/** One result row. `key` is empty until grouped aggregates exist. */
+export interface AggregateGroup {
+  key: JsonObject;
+  [name: string]: JsonValue;
+}
+
+export interface AggregateResult {
+  groups: AggregateGroup[];
+}

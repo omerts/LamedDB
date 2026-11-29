@@ -11,6 +11,7 @@ import { OversizedBodyError, readJsonBody, readLimitedBody } from "./body.js";
 const HEALTH_PATH = "/health";
 const RECORD_PATH = /^\/v1\/collections\/([^/]+)\/records\/([^/]+)$/;
 const LIST_PATH = /^\/v1\/collections\/([^/]+)\/records$/;
+const QUERY_PATH = /^\/v1\/collections\/([^/]+)\/query$/;
 const FILTER_KEY = /^filter\[([^[\]]+)\](?:\[([^[\]]+)\])?$/;
 const COLLECTION_PATH = /^\/v1\/collections\/([^/]+)$/;
 
@@ -226,6 +227,12 @@ async function route(
     return listRecords(req, url, service, listMatch[1]);
   }
 
+  const queryMatch = QUERY_PATH.exec(path);
+
+  if (queryMatch) {
+    return queryCollection(req, url, service, queryMatch[1]);
+  }
+
   const recordMatch = RECORD_PATH.exec(path);
 
   if (!recordMatch) {
@@ -341,6 +348,36 @@ async function listRecords(
   const page = await service.listRecords(name, options);
 
   return { status: 200, body: page };
+}
+
+/**
+ * `POST /v1/collections/{name}/query`: aggregate mode.
+ * No query parameters. The body is `{ where?, aggregates }`.
+ */
+async function queryCollection(
+  req: IncomingMessage,
+  url: URL,
+  service: CollectionService,
+  segment: string | undefined,
+): Promise<HttpResult> {
+  if (req.method !== "POST") {
+    return methodNotAllowed(["POST"]);
+  }
+
+  if (segment === undefined) {
+    throw new LamedError("not_found", `No route for POST ${url.pathname}.`);
+  }
+
+  const name = decodePathSegment(segment);
+
+  rejectUnexpectedQuery(url);
+  rejectIfMatch(req);
+  rejectIdempotencyKey(req);
+  rejectIfNoneMatch(req, "If-None-Match is not supported on this request.");
+
+  const result = await service.aggregateRecords(name, await readJsonBody(req));
+
+  return { status: 200, body: result };
 }
 
 function readListQuery(url: URL): { limit?: string; cursor?: string; sort?: string; filter: Record<string, Record<string, string>> } {

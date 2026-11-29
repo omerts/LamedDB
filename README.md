@@ -133,6 +133,7 @@ curl -sS -D - -o /dev/null -X DELETE http://127.0.0.1:8080/v1/collections/orders
 | `collection.get(id)` | `GET /v1/collections/{name}/records/{id}` | `200` and the record with `ETag`, or `404` |
 | `collection.delete(id)` | `DELETE /v1/collections/{name}/records/{id}` | `204` with no body, or `404` |
 | `collection.list({ limit?, cursor?, sort?, filter? })` | `GET /v1/collections/{name}/records` | `200` and `{ records, nextCursor }`, or `404`. See [List records](#list-records) |
+| `collection.aggregate({ where?, aggregates })` | `POST /v1/collections/{name}/query` | `200` and `{ groups }` with one group, or `404`. See [Aggregates](#aggregates) |
 
 Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Codes include `invalid_argument` (400), `unauthenticated` (401), `not_found` (404), `already_exists` (409), `idempotency_conflict` (409), and `precondition_failed` (412).
 
@@ -178,11 +179,47 @@ The response is `{ "records": [{ "id", "version", "data" }], "nextCursor": strin
 
 Filterable fields are the declared fields, their aliases, and `id`. Values are read by the declared type: strings as is, integers as whole numbers, timestamps as UTC with milliseconds. The bare value `null` means "null or missing" (so the string `"null"` cannot be matched). An unknown field, an unknown operator, an operator that does not fit the type, a bad value, and a malformed key are `400`, and the message names the field or operator and lists the valid ones.
 
-**Aliases.** A collection can declare `aliases` when it is created, such as `{ fields: { totalCents: "integer" }, aliases: { amount: "totalCents" } }`. Callers can use `amount` in `filter` and `sort`. An alias cannot equal a declared field or `id`, and must point at a declared field. A bad alias is `400` and the collection is not created.
+**Aliases.** A collection can declare `aliases` when it is created, such as `{ fields: { totalCents: "integer" }, aliases: { amount: "totalCents" } }`. Callers can use `amount` in `filter`, `sort`, and aggregate fields. An alias cannot equal a declared field or `id`, and must point at a declared field. A bad alias is `400` and the collection is not created.
 
 **Sort.** `sort=field` ascending, `sort=-field` descending, one field. Sortable: `id`, and integer or timestamp fields (or their aliases). Missing and null values come first ascending and last descending. Ties are broken by ascending `id`.
 
 **Errors.** `401` without a key (checked first), `404` for a missing collection, `405` with `Allow: GET` for other methods (after the key check, whatever else the request carries), `400` for a bad `limit`, `cursor`, `sort`, or filter, or for a body, `If-Match`, `If-None-Match`, or `Idempotency-Key`. This is the only route that accepts query parameters, and only `limit`, `cursor`, `sort`, and `filter[...]`.
+
+## Aggregates
+
+`POST /v1/collections/{name}/query` returns exact totals for the records that match a filter. The call is plain HTTP, so any language can use it. Listing stays on `GET /v1/collections/{name}/records`. The body is `{ "where"?, "aggregates" }`. The response is `{ "groups": [ { "key": {}, "<name>": <value> } ] }` with exactly one group. `key` is empty because this version does not group.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/collections/orders/query \
+  -H 'authorization: Bearer dev-key' \
+  -H 'content-type: application/json' \
+  -d '{"where":{"status":"paid","amount":{"gte":1000}},"aggregates":{"orders":{"op":"count"},"revenueCents":{"op":"sum","field":"amount"},"earliest":{"op":"min","field":"createdAt"},"latest":{"op":"max","field":"createdAt"}}}'
+```
+
+```ts
+const totals = await db.collection("orders").aggregate({
+  where: { status: "paid", amount: { gte: 1000 } },
+  aggregates: {
+    orders: { op: "count" },
+    revenueCents: { op: "sum", field: "amount" },
+    earliest: { op: "min", field: "createdAt" },
+    latest: { op: "max", field: "createdAt" },
+  },
+});
+// totals.groups[0] is { key: {}, orders: "1", revenueCents: "12900", earliest: "...", latest: "..." }
+```
+
+`where` is optional. Omit it to match every record. It uses the same operators, aliases, and limits as [list filters](#list-records): shorthand equality or `{ gte: 1000 }`, up to 10 clauses, aliases included. `in` is an array in JSON.
+
+| Operator | Field | Empty input | Result |
+| --- | --- | --- | --- |
+| `count` | none. It counts matching records, not values | `"0"` | decimal string |
+| `sum` | a declared integer, or an alias of one | `null` | decimal string. Missing and null values are skipped |
+| `min`, `max` | a declared string, integer, or timestamp, an alias, or `id` | `null` | the value itself, a JSON number or string. Missing and null values are skipped |
+
+An aggregate name is a letter or underscore, then letters, digits, or underscores, up to 64 characters. It cannot be `key`. At most 10 aggregates. A sum that would leave the safe integer range is `400` `invalid_argument`, not a rounded number. The call reads one snapshot and scans the collection the same way a list does. `groupBy`, `select`, and `orderBy` are rejected.
+
+**Errors.** `401` without a key, before the body is read. `404` for a missing collection. `405` with `Allow: POST` for other methods. `400` for an unknown body field, an empty `aggregates`, more than 10 aggregates, an unknown operator or field, `sum` on a string or timestamp, a bad `where`, a query parameter, a non-JSON body, or `If-Match`, `If-None-Match`, or `Idempotency-Key`.
 
 ## Synthetic check
 
@@ -215,4 +252,4 @@ MCP client config:
 
 ## Not in this slice
 
-Idempotency for collection creation, event emit, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields, counts) are follow-ups. Listing scans the collection on every page. `If-Match` on create, get, and delete is rejected. `Idempotency-Key` on create, get, and delete is rejected. `If-None-Match` on get and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`. A request body on get or delete is rejected. Those inputs are not silently ignored.
+Idempotency for collection creation, event emit, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create, get, and delete is rejected. `Idempotency-Key` on create, get, and delete is rejected. `If-None-Match` on get and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`. A request body on get or delete is rejected. Those inputs are not silently ignored.

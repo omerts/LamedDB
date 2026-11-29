@@ -1,5 +1,5 @@
-import type { AliasMap, CollectionInfo, FieldMap, JsonObject, RecordEnvelope } from "../types.js";
-import type { ListPosition, RecordFilter, RecordSort } from "./query.js";
+import type { AggregateGroup, AliasMap, CollectionInfo, FieldMap, JsonObject, RecordEnvelope } from "../types.js";
+import type { AggregateSpec, ListPosition, RecordFilter, RecordSort } from "./query.js";
 
 /** One recorded attempt of a record put. The fingerprint identifies the request. */
 export interface IdempotentPut {
@@ -51,6 +51,20 @@ export interface ListRecordsResult {
   hasMore: boolean;
 }
 
+export interface AggregateRecordsInput {
+  collection: string;
+  /** The `revision` from the `getCollection` result. The aggregate fails when that collection was replaced. */
+  collectionRevision: number;
+  /** Every clause must match. */
+  filters: readonly RecordFilter[];
+  /** Already checked. `field` is a declared field or `id`, never an alias. */
+  aggregates: readonly AggregateSpec[];
+}
+
+export interface AggregateRecordsResult {
+  groups: AggregateGroup[];
+}
+
 export interface PutRecordResult {
   created: boolean;
   record: RecordEnvelope;
@@ -87,6 +101,10 @@ export interface PutRecordResult {
  * collection, or one whose revision is not `collectionRevision`, throws not_found.
  * `getCollection` returns the current revision. `createCollection` does not
  * include that revision in the collection payload.
+ * `aggregateRecords` returns one group for the records that match `filters`.
+ * It reads one consistent snapshot per call and does not yield between that
+ * scan and the totals. A missing collection, or one whose revision is not
+ * `collectionRevision`, throws not_found. It does not write.
  */
 export interface Store {
   createCollection(name: string, fields: FieldMap, aliases?: AliasMap): Promise<CollectionInfo>;
@@ -102,4 +120,6 @@ export interface Store {
   deleteRecord(collection: string, id: string): Promise<boolean>;
 
   listRecords(input: ListRecordsInput): Promise<ListRecordsResult>;
+
+  aggregateRecords(input: AggregateRecordsInput): Promise<AggregateRecordsResult>;
 }

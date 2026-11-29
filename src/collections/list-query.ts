@@ -46,6 +46,28 @@ export function parseListQuery(options: unknown, collection: CollectionState): P
   return { limit, filters, sort, queryHash, ...(after === undefined ? {} : { after }) };
 }
 
+/** Resolve a caller-facing name to a declared field or `id`. Aliases count as their field. */
+export function resolveQueryField(name: string, collection: CollectionState): ResolvedField | undefined {
+  return resolveField(name, collection);
+}
+
+/** `"id", "status", "amount"` for error text. */
+export function knownQueryFieldList(collection: CollectionState): string {
+  return knownNames(collection);
+}
+
+/**
+ * Parse a filter object from a list query or an aggregate `where`.
+ * `parameter` is the name the caller used, so the error points at `filter` or `where`.
+ */
+export function parseRecordFilters(
+  value: unknown,
+  collection: CollectionState,
+  parameter: "filter" | "where" = "filter",
+): RecordFilter[] {
+  return parseFilters(value, collection, parameter);
+}
+
 /** The cursor for the page that ended at `last`. The sort value is stored so a deleted record cannot lose the place. */
 export function encodeCursor(
   collection: CollectionState,
@@ -143,13 +165,17 @@ function parseSort(value: unknown, collection: CollectionState): RecordSort {
   return { field: resolved.field, direction };
 }
 
-function parseFilters(value: unknown, collection: CollectionState): RecordFilter[] {
+function parseFilters(
+  value: unknown,
+  collection: CollectionState,
+  parameter: "filter" | "where" = "filter",
+): RecordFilter[] {
   if (value === undefined) {
     return [];
   }
 
   if (!isPlainObject(value)) {
-    throw invalid("filter must be an object of field to value or operators.", "filter");
+    throw invalid(`${parameter} must be an object of field to value or operators.`, parameter);
   }
 
   const clauses: { name: string; op: string; raw: unknown }[] = [];
@@ -161,7 +187,7 @@ function parseFilters(value: unknown, collection: CollectionState): RecordFilter
       if (Object.keys(entry).length === 0) {
         throw invalid(
           `Filter "${preview(name)}" has no operator. Use a value, or an object such as { gte: 1 }. Operators: ${OPERATORS.join(", ")}.`,
-          "filter",
+          parameter,
         );
       }
 
@@ -174,7 +200,9 @@ function parseFilters(value: unknown, collection: CollectionState): RecordFilter
   }
 
   if (clauses.length > LIMITS.maxFilterClauses) {
-    throw invalid(`A list request can have at most ${LIMITS.maxFilterClauses} filter clauses, got ${clauses.length}.`, "filter");
+    const noun = parameter === "where" ? "An aggregate query" : "A list request";
+
+    throw invalid(`${noun} can have at most ${LIMITS.maxFilterClauses} filter clauses, got ${clauses.length}.`, parameter);
   }
 
   const seen = new Set<string>();
@@ -184,24 +212,24 @@ function parseFilters(value: unknown, collection: CollectionState): RecordFilter
     const shown = `${preview(clause.name)}[${preview(clause.op)}]`;
 
     if (!(OPERATORS as readonly string[]).includes(clause.op)) {
-      throw invalid(`Unknown filter operator "${preview(clause.op)}" on "${preview(clause.name)}". Operators: ${OPERATORS.join(", ")}.`, "filter");
+      throw invalid(`Unknown filter operator "${preview(clause.op)}" on "${preview(clause.name)}". Operators: ${OPERATORS.join(", ")}.`, parameter);
     }
 
     const resolved = resolveField(clause.name, collection);
 
     if (resolved === undefined) {
-      throw invalid(`Cannot filter by unknown field "${preview(clause.name)}". Known fields: ${knownNames(collection)}.`, "filter");
+      throw invalid(`Cannot filter by unknown field "${preview(clause.name)}". Known fields: ${knownNames(collection)}.`, parameter);
     }
 
     const op = clause.op as FilterOperator;
     const key = `${resolved.field}\u0000${op}`;
 
     if (seen.has(key)) {
-      throw invalid(`Filter ${shown} is repeated. Each field can be used once per operator (aliases count as their field).`, "filter");
+      throw invalid(`Filter ${shown} is repeated. Each field can be used once per operator (aliases count as their field).`, parameter);
     }
 
     seen.add(key);
-    filters.push({ field: resolved.field, op, value: parseFilterValue(clause.raw, op, resolved, shown) });
+    filters.push({ field: resolved.field, op, value: parseFilterValue(clause.raw, op, resolved, shown, parameter) });
   }
 
   return filters;
@@ -212,20 +240,21 @@ function parseFilterValue(
   op: FilterOperator,
   resolved: ResolvedField,
   shown: string,
+  parameter: "filter" | "where",
 ): JsonValue | readonly JsonValue[] {
   const text = typeof raw === "number" && Number.isSafeInteger(raw) ? String(raw) : raw;
 
   if (typeof text !== "string") {
-    throw invalid(`Filter ${shown} needs a string value.`, "filter");
+    throw invalid(`Filter ${shown} needs a string value.`, parameter);
   }
 
   if (op === "prefix") {
     if (resolved.type !== "string") {
-      throw invalid(`Operator "prefix" only works on string fields, but "${resolved.field}" is ${resolved.type}.`, "filter");
+      throw invalid(`Operator "prefix" only works on string fields, but "${resolved.field}" is ${resolved.type}.`, parameter);
     }
 
     if (text.length === 0) {
-      throw invalid(`Filter ${shown} needs a non-empty prefix.`, "filter");
+      throw invalid(`Filter ${shown} needs a non-empty prefix.`, parameter);
     }
 
     return text;
@@ -235,22 +264,22 @@ function parseFilterValue(
     const parts = text.split(",");
 
     if (parts.length > LIMITS.maxInValues) {
-      throw invalid(`Filter ${shown} needs 1 to ${LIMITS.maxInValues} comma-separated values (an empty value is one empty string).`, "filter");
+      throw invalid(`Filter ${shown} needs 1 to ${LIMITS.maxInValues} comma-separated values (an empty value is one empty string).`, parameter);
     }
 
-    return parts.map((part) => parseScalar(part, resolved, shown));
+    return parts.map((part) => parseScalar(part, resolved, shown, parameter));
   }
 
-  const value = parseScalar(text, resolved, shown);
+  const value = parseScalar(text, resolved, shown, parameter);
 
   if (value === null && op !== "eq" && op !== "ne") {
-    throw invalid(`Operator "${op}" cannot compare with null (filter ${shown}).`, "filter");
+    throw invalid(`Operator "${op}" cannot compare with null (filter ${shown}).`, parameter);
   }
 
   return value;
 }
 
-function parseScalar(text: string, resolved: ResolvedField, shown: string): JsonValue {
+function parseScalar(text: string, resolved: ResolvedField, shown: string, parameter: "filter" | "where"): JsonValue {
   if (text === "null") {
     return null;
   }
@@ -266,14 +295,14 @@ function parseScalar(text: string, resolved: ResolvedField, shown: string): Json
       return value;
     }
 
-    throw invalid(`Filter ${shown} needs an integer in the safe integer range, or null, for field "${resolved.field}".`, "filter");
+    throw invalid(`Filter ${shown} needs an integer in the safe integer range, or null, for field "${resolved.field}".`, parameter);
   }
 
   if (isCanonicalTimestamp(text)) {
     return text;
   }
 
-  throw invalid(`Filter ${shown} needs a UTC timestamp such as "2026-11-19T08:15:00.000Z", or null, for field "${resolved.field}".`, "filter");
+  throw invalid(`Filter ${shown} needs a UTC timestamp such as "2026-11-19T08:15:00.000Z", or null, for field "${resolved.field}".`, parameter);
 }
 
 function hashQuery(filters: readonly RecordFilter[], sort: RecordSort): string {
