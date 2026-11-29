@@ -6,7 +6,7 @@ LamedDB is a cloud-native database that adapts how it stores, serves, and stream
 
 The pilot is a TypeScript SDK and HTTP API for single-region workflows such as orders, tickets, and activity.
 
-The default store is in memory behind a `Store` interface. Set `LAMEDDB_DATABASE_URL` to use PostgreSQL instead. Every request needs an API key. The server binds to `127.0.0.1` unless `HOST` is set, and it refuses to start when `LAMEDDB_API_KEYS` is missing.
+Data is stored behind a `Store` interface. Set `LAMEDDB_DATABASE_URL` to keep collections, records, and the idempotency retry window in PostgreSQL across restarts. Every request needs an API key. The server binds to `127.0.0.1` unless `HOST` is set, and it refuses to start when `LAMEDDB_API_KEYS` is missing.
 
 ## Requirements
 
@@ -24,7 +24,7 @@ npm install
 npm test
 ```
 
-PostgreSQL store tests run only when `LAMEDDB_TEST_DATABASE_URL` is set. Otherwise they are skipped.
+When `LAMEDDB_TEST_DATABASE_URL` is set, the store contract and the HTTP and SDK tests run against PostgreSQL. When it is unset, the contract is skipped and the HTTP tests use the process store.
 
 ## Run
 
@@ -42,7 +42,7 @@ Set `LAMEDDB_API_KEYS` to one or more comma-separated API keys before starting t
 
 ## PostgreSQL
 
-Leave `LAMEDDB_DATABASE_URL` unset to keep the in-memory store. Set it to a PostgreSQL connection URL to keep collections and records after a restart. The server runs an idempotent migration on startup. The URL is never logged and is never included in an error.
+Leave `LAMEDDB_DATABASE_URL` unset to keep the in-memory store. Set it to a PostgreSQL connection URL to keep collections, records, and the idempotency retry window after a restart. The server runs an idempotent migration on startup. The URL is never logged and is never included in an error.
 
 ```bash
 docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
@@ -61,7 +61,7 @@ Declared field types are `string`, `integer` (a JSON safe integer), and `timesta
 
 `idempotencyKey` is sent as `Idempotency-Key` (1–255 printable ASCII characters, with no leading or trailing whitespace). The same put — same collection, id, document, and options, including `ifVersion` — returns the original status and body and does not write again. A different put that reuses the key returns `409` `idempotency_conflict` and does not write. A failed put (`4xx`) is not remembered, so a corrected retry can use the same key. Keys are scoped to one collection. A later record delete does not clear the key: the retry still returns the original put and does not recreate the record. `If-Match` and `Idempotency-Key` can be sent on the same put. Collection create, collection delete, record get, and record delete reject the idempotency header.
 
-A stored key expires after 24 hours. Set `IDEMPOTENCY_TTL_MS` to a positive number of milliseconds to change that. Each collection keeps at most 10000 keys. Set `IDEMPOTENCY_MAX_KEYS` to change the cap. When a successful put would go past the cap, the oldest stored key is dropped. Replaying a key does not make it newer, and it does not extend the TTL. An expired or dropped key is a new request: it is processed again, including when the body differs. A replay before expiry still returns the original response. Deleting the collection drops its keys, its records, and its version counters. Recreating the collection starts versions at 1, and a key from the deleted collection is new.
+A stored key expires after 24 hours. Set `IDEMPOTENCY_TTL_MS` to a positive number of milliseconds to change that. Each collection keeps at most 10000 keys. Set `IDEMPOTENCY_MAX_KEYS` to change the cap. When a successful put would go past the cap, the oldest stored key is dropped. Replaying a key does not make it newer, and it does not extend the TTL. An expired or dropped key is a new request: it is processed again, including when the body differs. A replay before expiry still returns the original response. On PostgreSQL, that window survives a process restart: the replay still returns the original response and does not write again. Deleting the collection drops its keys, its records, and its version counters. Recreating the collection starts versions at 1, and a key from the deleted collection is new.
 
 ```ts
 import { LamedDB } from "lameddb";

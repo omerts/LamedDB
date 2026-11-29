@@ -119,11 +119,14 @@ export class PostgresStore implements Store {
   async migrate(): Promise<void> {
     await this.withTransaction(async (client) => {
       await client.query(`CREATE SCHEMA IF NOT EXISTS ${this.schemaSql}`);
+      // New schemas use json so object key order survives a round trip.
+      // An existing jsonb column is left unchanged. Converting it would rewrite the table
+      // under an exclusive lock, and jsonb has already dropped the original key order.
       await client.query(
         `CREATE TABLE IF NOT EXISTS ${this.collections} (
           name text PRIMARY KEY,
-          fields jsonb NOT NULL,
-          aliases jsonb NOT NULL,
+          fields json NOT NULL,
+          aliases json NOT NULL,
           revision bigint NOT NULL,
           next_change bigint NOT NULL
         )`,
@@ -133,7 +136,7 @@ export class PostgresStore implements Store {
           collection text NOT NULL REFERENCES ${this.collections} (name) ON DELETE CASCADE,
           id text NOT NULL,
           version bigint NOT NULL,
-          data jsonb NOT NULL,
+          data json NOT NULL,
           PRIMARY KEY (collection, id)
         )`,
       );
@@ -154,7 +157,7 @@ export class PostgresStore implements Store {
           was_created boolean NOT NULL,
           record_id text NOT NULL,
           record_version bigint NOT NULL,
-          record_data jsonb NOT NULL,
+          record_data json NOT NULL,
           stored_at bigint NOT NULL,
           seq bigint NOT NULL,
           PRIMARY KEY (collection, idempotency_key)
@@ -277,7 +280,7 @@ export class PostgresStore implements Store {
       try {
         await client.query(
           `INSERT INTO ${this.collections} (name, fields, aliases, revision, next_change)
-           VALUES ($1, $2::jsonb, $3::jsonb, $4, 0)`,
+           VALUES ($1, $2::json, $3::json, $4, 0)`,
           [name, JSON.stringify(storedFields), JSON.stringify(storedAliases), revision],
         );
       } catch (error) {
@@ -418,7 +421,7 @@ export class PostgresStore implements Store {
     return {
       id: row.id,
       version: readInteger(row.version, "version"),
-      data: readJsonObject(row.data),
+      data: cloneDocument(readJsonObject(row.data)),
     };
   }
 
@@ -467,7 +470,10 @@ export class PostgresStore implements Store {
     return { groups: [computeAggregates(records, input.filters, input.aggregates)] };
   }
 
-  /** Every record of one collection revision, from a single statement snapshot. */
+  /**
+   * Every record of one collection revision, from a single statement snapshot.
+   * The rows are not copied here. `listRecords` copies only the page it returns.
+   */
   private async readCollectionSnapshot(collection: string, collectionRevision: number): Promise<RecordEnvelope[]> {
     const rows = await this.rowsFromPool<{
       revision: string;
@@ -642,12 +648,12 @@ export class PostgresStore implements Store {
   ): Promise<void> {
     if (exists) {
       await client.query(
-        `UPDATE ${this.records} SET version = $3, data = $4::jsonb WHERE collection = $1 AND id = $2`,
+        `UPDATE ${this.records} SET version = $3, data = $4::json WHERE collection = $1 AND id = $2`,
         [collection, record.id, record.version, JSON.stringify(record.data)],
       );
     } else {
       await client.query(
-        `INSERT INTO ${this.records} (collection, id, version, data) VALUES ($1, $2, $3, $4::jsonb)`,
+        `INSERT INTO ${this.records} (collection, id, version, data) VALUES ($1, $2, $3, $4::json)`,
         [collection, record.id, record.version, JSON.stringify(record.data)],
       );
     }
@@ -741,7 +747,7 @@ export class PostgresStore implements Store {
     await client.query(
       `INSERT INTO ${this.idempotency}
         (collection, idempotency_key, fingerprint, was_created, record_id, record_version, record_data, stored_at, seq)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, nextval($9::regclass))`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7::json, $8, nextval($9::regclass))`,
       [
         collection,
         idempotency.key,
@@ -995,7 +1001,7 @@ function collectionInfo(name: string, fields: FieldMap, aliases: AliasMap): Coll
 }
 
 function cloneDocument(data: JsonObject): JsonObject {
-  const parsed: unknown = JSON.parse(JSON.stringify(data));
+  const parsed: unknown = structuredClone(data);
 
   if (!isPlainData(parsed)) {
     throw new LamedError("invalid_argument", "Record data must be a JSON object.");
@@ -1068,7 +1074,7 @@ function readJsonObject(value: unknown): JsonObject {
     throw new LamedError("internal", "Stored record is unreadable.");
   }
 
-  return cloneDocument(parsed);
+  return parsed;
 }
 
 function readJsonValue(value: unknown): unknown {
