@@ -274,6 +274,173 @@ if (testDatabaseUrl === undefined) {
       }
     });
 
+    it("keeps field, alias, and document key order when older jsonb columns are migrated to json", async () => {
+      const schema = `j_${randomBytes(8).toString("hex")}`;
+
+      schemas.push(schema);
+
+      const store = new PostgresStore(contractStoreOptions(databaseUrl, schema, pool, undefined));
+      const qualified = escapeIdentifier(schema);
+
+      try {
+        await store.migrate();
+        await pool.query(`ALTER TABLE ${qualified}.collections ALTER COLUMN fields TYPE jsonb USING fields::jsonb`);
+        await pool.query(`ALTER TABLE ${qualified}.collections ALTER COLUMN aliases TYPE jsonb USING aliases::jsonb`);
+        await pool.query(`ALTER TABLE ${qualified}.records ALTER COLUMN data TYPE jsonb USING data::jsonb`);
+        await pool.query(
+          `ALTER TABLE ${qualified}.idempotency ALTER COLUMN record_data TYPE jsonb USING record_data::jsonb`,
+        );
+        await store.migrate();
+        await store.migrate();
+
+        const types = await pool.query<{ udt_name: string }>(
+          `SELECT udt_name
+           FROM information_schema.columns
+           WHERE table_schema = $1
+             AND (
+               (table_name = 'collections' AND column_name IN ('fields', 'aliases'))
+               OR (table_name = 'records' AND column_name = 'data')
+               OR (table_name = 'idempotency' AND column_name = 'record_data')
+             )`,
+          [schema],
+        );
+
+        expect(types.rows).toHaveLength(4);
+        expect(types.rows.every((row) => row.udt_name === "json")).toBe(true);
+
+        await store.createCollection(
+          "orders",
+          { status: "string", totalCents: "integer", createdAt: "timestamp" },
+          { amount: "totalCents", state: "status" },
+        );
+
+        const loaded = await store.getCollection("orders");
+
+        if (loaded === null || loaded.aliases === undefined) {
+          throw new Error("expected the collection and its aliases to be stored");
+        }
+
+        expect(Object.keys(loaded.fields)).toEqual(["status", "totalCents", "createdAt"]);
+        expect(Object.keys(loaded.aliases)).toEqual(["amount", "state"]);
+
+        const document = { status: "open", totalCents: 10, createdAt: "2026-11-01T00:00:00.000Z" };
+        const written = await store.putRecord({
+          collection: "orders",
+          id: "a",
+          data: document,
+          createOnly: false,
+          collectionRevision: loaded.revision,
+          idempotency: { key: "once", fingerprint: "once" },
+        });
+
+        expect(Object.keys(written.record.data)).toEqual(["status", "totalCents", "createdAt"]);
+        expect(Object.keys((await store.getRecord("orders", "a"))?.data ?? {})).toEqual([
+          "status",
+          "totalCents",
+          "createdAt",
+        ]);
+
+        const replayed = await store.putRecord({
+          collection: "orders",
+          id: "a",
+          data: { createdAt: document.createdAt, totalCents: document.totalCents, status: document.status },
+          createOnly: false,
+          collectionRevision: loaded.revision,
+          idempotency: { key: "once", fingerprint: "once" },
+        });
+
+        expect(Object.keys(replayed.record.data)).toEqual(["status", "totalCents", "createdAt"]);
+        expect(replayed).toEqual(written);
+      } finally {
+        await store.close();
+      }
+    });
+
+    it("replays an idempotency key after the store is closed and reopened, and does not write again", async () => {
+      const schema = `k_${randomBytes(8).toString("hex")}`;
+
+      schemas.push(schema);
+
+      const key = { key: "ord-paid", fingerprint: "paid-once" };
+      const document = { status: "paid", note: "once" };
+      const firstPool = new Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 10_000 });
+      const first = new PostgresStore({ connectionString: databaseUrl, schema, pool: firstPool });
+      let written: Awaited<ReturnType<PostgresStore["putRecord"]>> | undefined;
+
+      try {
+        await first.migrate();
+        await first.createCollection("orders", { status: "string" });
+
+        const created = await first.getCollection("orders");
+
+        if (created === null) {
+          throw new Error("expected the collection to be stored");
+        }
+
+        written = await first.putRecord({
+          collection: "orders",
+          id: "a",
+          data: document,
+          createOnly: false,
+          collectionRevision: created.revision,
+          idempotency: key,
+        });
+        expect(await first.listChanges("orders")).toEqual([
+          { position: 1, type: "put", id: "a", version: 1, time: expect.any(Number) },
+        ]);
+        await first.close();
+      } finally {
+        await firstPool.end();
+      }
+
+      if (written === undefined) {
+        throw new Error("expected the first put to be stored");
+      }
+
+      const secondPool = new Pool({ connectionString: databaseUrl, max: 2, connectionTimeoutMillis: 10_000 });
+      const second = new PostgresStore({ connectionString: databaseUrl, schema, pool: secondPool });
+
+      try {
+        await second.migrate();
+
+        const orders = await second.getCollection("orders");
+
+        if (orders === null) {
+          throw new Error("expected the collection to survive the restart");
+        }
+
+        const replayed = await second.putRecord({
+          collection: "orders",
+          id: "a",
+          data: { note: "once", status: "paid" },
+          createOnly: false,
+          collectionRevision: orders.revision,
+          idempotency: key,
+        });
+
+        expect(replayed).toEqual(written);
+        expect(await second.getRecord("orders", "a")).toEqual(written.record);
+        expect(await second.listChanges("orders")).toEqual([
+          { position: 1, type: "put", id: "a", version: 1, time: expect.any(Number) },
+        ]);
+
+        await expect(
+          second.putRecord({
+            collection: "orders",
+            id: "a",
+            data: { status: "open" },
+            createOnly: false,
+            collectionRevision: orders.revision,
+            idempotency: { key: key.key, fingerprint: "other" },
+          }),
+        ).rejects.toMatchObject({ code: "idempotency_conflict" });
+        expect(await second.getRecord("orders", "a")).toEqual(written.record);
+        expect((await second.listChanges("orders")).map((change) => change.position)).toEqual([1]);
+      } finally {
+        await secondPool.end();
+      }
+    });
+
     it("writes one change per committed put or delete, and none when the transaction rolls back", async () => {
       const clock = { millis: 50 };
       const { store, release } = await openStore({ now: () => clock.millis });
