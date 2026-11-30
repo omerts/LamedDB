@@ -194,32 +194,24 @@ export class CollectionService {
    */
   async listRecords(name: string, options?: unknown): Promise<ListResult> {
     const collectionName = parseCollectionName(name);
-    const writer = this.pinned("listRecords", collectionName, ["getCollection"]);
-    const derived = this.derivedCandidate(writer, "listRecords");
+    const route = this.readRoute("listRecords", collectionName);
 
-    if (derived !== undefined) {
-      try {
-        return await this.finishList(derived, writer, collectionName, options);
-      } catch (error) {
-        if (!(error instanceof RouteFallback)) {
-          throw error;
-        }
+    try {
+      return await this.finishList(route, collectionName, options);
+    } catch (error) {
+      if (!(error instanceof RouteFallback) || !routeUsesDerivedEngine(route)) {
+        throw error;
+      }
 
-        if (error.refresh) {
-          this.observe?.({ kind: "fallback", collection: collectionName });
-        }
+      if (error.refresh) {
+        this.observe?.({ kind: "fallback", collection: collectionName });
       }
     }
 
-    return this.finishList(writer, writer, collectionName, options);
+    return this.finishList(this.open("listRecords", collectionName, ["getCollection"], false), collectionName, options);
   }
 
-  private async finishList(
-    route: ResolvedRoute,
-    writer: ResolvedRoute,
-    collectionName: string,
-    options: unknown,
-  ): Promise<ListResult> {
+  private async finishList(route: ResolvedRoute, collectionName: string, options: unknown): Promise<ListResult> {
     const found = await requireMethod(route, "getCollection")(collectionName);
 
     if (!found) {
@@ -231,7 +223,7 @@ export class CollectionService {
     const collection = found;
     const query = parseListQuery(options, collection);
 
-    if (route.engineId !== writer.engineId && !representationCovers(route, collection, referencedFields(query.filters, [query.sort.field]), true)) {
+    if (routeUsesDerivedEngine(route) && !representationCovers(route, collection, referencedFields(query.filters, [query.sort.field]), true)) {
       throw new RouteFallback();
     }
 
@@ -273,32 +265,24 @@ export class CollectionService {
 
     parseAggregateBody(query);
 
-    const writer = this.pinned("aggregateRecords", collectionName, ["getCollection"]);
-    const derived = this.derivedCandidate(writer, "aggregateRecords");
+    const route = this.readRoute("aggregateRecords", collectionName);
 
-    if (derived !== undefined) {
-      try {
-        return await this.finishAggregate(derived, writer, collectionName, query);
-      } catch (error) {
-        if (!(error instanceof RouteFallback)) {
-          throw error;
-        }
+    try {
+      return await this.finishAggregate(route, collectionName, query);
+    } catch (error) {
+      if (!(error instanceof RouteFallback) || !routeUsesDerivedEngine(route)) {
+        throw error;
+      }
 
-        if (error.refresh) {
-          this.observe?.({ kind: "fallback", collection: collectionName });
-        }
+      if (error.refresh) {
+        this.observe?.({ kind: "fallback", collection: collectionName });
       }
     }
 
-    return this.finishAggregate(writer, writer, collectionName, query);
+    return this.finishAggregate(this.open("aggregateRecords", collectionName, ["getCollection"], false), collectionName, query);
   }
 
-  private async finishAggregate(
-    route: ResolvedRoute,
-    writer: ResolvedRoute,
-    collectionName: string,
-    query: unknown,
-  ): Promise<AggregateResult> {
+  private async finishAggregate(route: ResolvedRoute, collectionName: string, query: unknown): Promise<AggregateResult> {
     const found = await requireMethod(route, "getCollection")(collectionName);
 
     if (!found) {
@@ -311,7 +295,7 @@ export class CollectionService {
     const parsed = parseAggregateQuery(query, collection);
     const aggregateFields = parsed.aggregates.flatMap((spec) => (spec.field === undefined ? [] : [spec.field]));
 
-    if (route.engineId !== writer.engineId && !representationCovers(route, collection, referencedFields(parsed.filters, aggregateFields), false)) {
+    if (routeUsesDerivedEngine(route) && !representationCovers(route, collection, referencedFields(parsed.filters, aggregateFields), false)) {
       throw new RouteFallback();
     }
 
@@ -364,50 +348,24 @@ export class CollectionService {
     };
   }
 
-  private pinned(operation: EngineOperation, collection: string, also: readonly EngineOperation[]): ResolvedRoute {
-    return this.open(operation, collection, also, false);
-  }
-
-  /**
-   * A derived engine for this pinned generation, or undefined when the writer should serve the use case.
-   * Field coverage is checked after that engine returns the collection, and a miss retries the whole use case on the writer.
-   */
-  private derivedCandidate(
-    writer: ResolvedRoute,
-    operation: "listRecords" | "aggregateRecords",
-  ): ResolvedRoute | undefined {
-    const ready = writer.representations.filter((representation) => {
-      return (
-        representation.collection === writer.collection &&
-        representation.appliedPosition !== undefined &&
-        representation.manifestVersion !== undefined
-      );
+  /** One `resolveRead` result. Coverage and the scan stay on this route. */
+  private readRoute(operation: "listRecords" | "aggregateRecords", collection: string): ResolvedRoute {
+    const route = this.router.resolveRead({
+      operation,
+      collection,
+      scope: "default",
+      consistency: "strong",
     });
 
-    if (ready.length === 0) {
-      return undefined;
-    }
-
-    const ordered = [...ready].sort((left, right) =>
-      operation === "listRecords" ? right.fields.length - left.fields.length : left.fields.length - right.fields.length,
-    );
-
-    for (const representation of ordered) {
-      const selected = this.router.selectRead(writer, {
-        operation,
-        schemaVersion: representation.schemaVersion,
-        declaredFields: [...representation.fields],
-        referencedFields: [...representation.fields],
-        needsOrdering: operation === "listRecords",
-        fullRecord: operation === "listRecords",
-      });
-
-      if (selected.engineId !== writer.engineId && selected.operations.includes("getCollection") && selected.operations.includes(operation)) {
-        return selected;
+    for (const required of [operation, "getCollection"] as const) {
+      if (!route.operations.includes(required)) {
+        throw new LamedError("internal", `No qualified route for operation "${required}".`, {
+          operation: required,
+        });
       }
     }
 
-    return undefined;
+    return route;
   }
 
   private open(
@@ -511,6 +469,12 @@ function parseServiceOptions(options: unknown): CollectionServiceOptions {
   }
 
   return parsed;
+}
+
+function routeUsesDerivedEngine(route: ResolvedRoute): boolean {
+  return route.representations.some((representation) => {
+    return representation.engine === route.engineId && representation.collection === route.collection;
+  });
 }
 
 function representationCovers(

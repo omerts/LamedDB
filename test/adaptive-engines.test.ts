@@ -584,11 +584,30 @@ describe("adaptive postgres and duckdb", () => {
       ],
     });
 
-    const service = new CollectionService(new Router(registry, catalog));
+    const router = new Router(registry, catalog);
+    let readResolutions = 0;
+    let switched = 0;
+    const resolveRead = router.resolveRead.bind(router);
+    const selectRead = router.selectRead.bind(router);
+
+    router.resolveRead = (request) => {
+      readResolutions += 1;
+
+      return resolveRead(request);
+    };
+    router.selectRead = (pinned, request) => {
+      switched += 1;
+
+      return selectRead(pinned, request);
+    };
+
+    const service = new CollectionService(router);
     const page = await service.listRecords("orders");
 
     expect(page.records.map((record) => record.id)).toEqual(["a"]);
     expect(seen).toEqual(["duckdb getCollection", "duckdb listRecords"]);
+    expect(readResolutions).toBe(1);
+    expect(switched).toBe(0);
   });
 
   it("queues a short read behind a long local query", async () => {

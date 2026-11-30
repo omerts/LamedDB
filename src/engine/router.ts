@@ -46,8 +46,8 @@ export interface ResolvedRoute {
   /** Collection this route was resolved for. */
   collection: string;
   /**
-   * Derived reads published in the pinned generation.
-   * `selectRead` uses this list and does not read the catalog again.
+   * Derived reads published on the generation this route was resolved from.
+   * Coverage uses this list and does not read the catalog again.
    */
   representations: readonly ReadRepresentation[];
 }
@@ -56,9 +56,11 @@ const REQUEST_FIELDS = new Set(["operation", "collection", "scope", "consistency
 
 /**
  * Resolves a logical request to one engine.
- * `resolve` pins the write authority. `selectRead` may serve a list or an aggregate
- * from a derived representation on that same pinned generation when the representation
- * covers the query. A later catalog publish does not change a route already returned.
+ * `resolve` pins the write authority and does not substitute another engine.
+ * `resolveRead` is the one resolution for a list or an aggregate. It returns the
+ * derived read when a representation on that generation can serve the operation,
+ * and the write authority otherwise. A later catalog publish does not change a
+ * route already returned.
  */
 export class Router {
   private readonly registry: EngineRegistry;
@@ -110,9 +112,58 @@ export class Router {
   }
 
   /**
-   * Choose a derived read for a list or an aggregate already pinned by `resolve`.
-   * The writer route is returned when no representation on that pin covers the query.
-   * Point reads and writes stay on the route `resolve` returned.
+   * The one engine for a list or an aggregate.
+   * The returned route is retained for `getCollection`, coverage, and the scan.
+   * A caller that must retry uses `resolve`, which stays on the write authority.
+   */
+  resolveRead(request: LogicalRequest): ResolvedRoute {
+    const parsed = parseLogicalRequest(request);
+
+    if (parsed.operation !== "listRecords" && parsed.operation !== "aggregateRecords") {
+      throw new LamedError("invalid_argument", "resolveRead serves a list or an aggregate.", {
+        operation: parsed.operation,
+      });
+    }
+
+    const authority = this.resolve(parsed);
+    const ready = authority.representations.filter((representation) => {
+      return (
+        representation.collection === authority.collection &&
+        representation.appliedPosition !== undefined &&
+        representation.manifestVersion !== undefined
+      );
+    });
+    const ordered = [...ready].sort((left, right) =>
+      parsed.operation === "listRecords" ? right.fields.length - left.fields.length : left.fields.length - right.fields.length,
+    );
+
+    for (const representation of ordered) {
+      const selected = chooseDerived(this.registry, authority, {
+        operation: parsed.operation,
+        schemaVersion: representation.schemaVersion,
+        declaredFields: [...representation.fields],
+        referencedFields: [...representation.fields],
+        needsOrdering: parsed.operation === "listRecords",
+        fullRecord: parsed.operation === "listRecords",
+      });
+
+      if (
+        selected !== undefined &&
+        selected.engineId !== authority.engineId &&
+        selected.operations.includes("getCollection") &&
+        selected.operations.includes(parsed.operation)
+      ) {
+        return selected;
+      }
+    }
+
+    return authority;
+  }
+
+  /**
+   * Choose a derived read for a list or an aggregate on an already returned route.
+   * The same route is returned when no representation on that pin covers the query.
+   * A list use case does not call this after `resolve`. It calls `resolveRead` once.
    */
   selectRead(pinned: ResolvedRoute, request: ReadSelection): ResolvedRoute {
     const route = parsePinnedRoute(pinned);
