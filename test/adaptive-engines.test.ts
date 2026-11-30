@@ -375,6 +375,309 @@ describe("adaptive postgres and duckdb", () => {
     }
   });
 
+  it("matches id aggregates and a __proto__ total, and lists after the manifest is removed", async () => {
+    const fixture = await openFixture(pool!, connectionString);
+    const memory = await startTestServer();
+
+    try {
+      await seed(fixture.db);
+      await seed(memory.db);
+      await fixture.sustain(() => fixture.db.collection("orders").aggregate(rangeAggregate()));
+
+      const idAggregate = {
+        aggregates: { first: { op: "min" as const, field: "id" }, last: { op: "max" as const, field: "id" } },
+      };
+
+      expect(await fixture.db.collection("orders").aggregate(idAggregate)).toEqual(
+        await memory.db.collection("orders").aggregate(idAggregate),
+      );
+      await fixture.db.collection("orders").put("ord_tail", row("paid", 1, LATER));
+      await memory.db.collection("orders").put("ord_tail", row("paid", 1, LATER));
+      await fixture.planner.idle();
+      expect(await fixture.db.collection("orders").aggregate(idAggregate)).toEqual(
+        await memory.db.collection("orders").aggregate(idAggregate),
+      );
+
+      const proto = await fetch(`${fixture.url}/v1/collections/orders/query`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TEST_API_KEY}`, "content-type": "application/json" },
+        body: '{"aggregates":{"__proto__":{"op":"count"}}}',
+      });
+      const protoBody = (await proto.json()) as { groups: Record<string, unknown>[] };
+
+      expect(proto.status).toBe(200);
+      expect(Object.getOwnPropertyDescriptor(protoBody.groups[0], "__proto__")?.value).toBe("4");
+
+      await rm(join(fixture.projectionDir, "current.json"), { force: true });
+      const page = await fixture.db.collection("orders").list();
+
+      expect(page.records.map((record) => record.id).sort()).toEqual(
+        (await memory.db.collection("orders").list()).records.map((record) => record.id).sort(),
+      );
+    } finally {
+      await fixture.close();
+      await memory.server.close();
+    }
+  }, 30_000);
+
+  it("does not answer from the old projection when the collection is recreated mid-read", async () => {
+    const schema = `a${randomBytes(4).toString("hex")}`;
+    const projectionDir = await mkdtemp(join(tmpdir(), "lamed-race-"));
+    const store = new RacingStore({ connectionString, schema, pool: pool! });
+
+    await store.migrate();
+    const projections = await DuckDbProjection.open(projectionDir, store, { engineId: "duckdb" });
+    const registry = new EngineRegistry();
+
+    registry.register("postgres", store, postgresStoreDescriptor());
+    registry.register("duckdb", projections, duckdbReadDescriptor());
+
+    const catalog = new Catalog(registry, "postgres");
+    const service = new CollectionService(new Router(registry, catalog));
+
+    try {
+      await service.createCollection("orders", { fields: { status: "string" } });
+      await service.putRecord("orders", "a", { status: "paid" });
+      const built = await projections.build("orders", ["status"]);
+
+      catalog.publish(catalog.current().generation, { representations: [built.representation] });
+      store.arm();
+
+      await expect(service.aggregateRecords("orders", { aggregates: { n: { op: "count" } } })).resolves.toEqual({
+        groups: [{ key: {}, n: "0" }],
+      });
+    } finally {
+      await projections.close();
+      await pool?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await rm(projectionDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries projection retirement when the first attempt fails", async () => {
+    const registry = new EngineRegistry();
+    const authority = {
+      async ensureAdaptiveIndex() {
+        return false;
+      },
+      async hasAdaptiveIndex() {
+        return false;
+      },
+      async getCollection() {
+        return { name: "orders", fields: { status: "string" }, revision: 1 };
+      },
+      async readSnapshot() {
+        throw new Error("snapshot");
+      },
+    };
+    let retired = 0;
+    const representation = {
+      engine: "duckdb",
+      collection: "orders",
+      fields: ["status"],
+      schemaVersion: 1,
+      sourceGeneration: 1,
+      appliedPosition: "1",
+      manifestVersion: 1,
+    };
+    const projections = {
+      async build() {
+        return { representation };
+      },
+      async restore() {},
+      async retire() {
+        retired += 1;
+
+        if (retired === 1) {
+          throw new Error("disk full");
+        }
+      },
+      async dropSuperseded() {},
+    };
+
+    registry.register("postgres", new MemoryStore(), postgresStoreDescriptor());
+    registry.register(
+      "duckdb",
+      { async getCollection() {}, async listRecords() {}, async aggregateRecords() {} } as never,
+      duckdbReadDescriptor(),
+    );
+
+    const catalog = new Catalog(registry, "postgres");
+
+    catalog.publish(1, { representations: [representation] });
+
+    const planner = new AdaptivePlanner({
+      registry,
+      catalog,
+      authority: authority as unknown as PostgresStore,
+      projections,
+      now: () => 1_000,
+      windowMs: 1,
+      minShapeCount: 1,
+      cooldownMs: 1,
+      fallbackLimit: 3,
+    });
+
+    planner.observe({ kind: "deleteCollection", collection: "orders" });
+    await planner.idle();
+    expect(retired).toBe(1);
+    expect(catalog.current().representations).toHaveLength(1);
+    await planner.decide();
+    expect(retired).toBe(2);
+    expect(catalog.current().representations).toEqual([]);
+    await planner.close();
+  });
+
+  it("reads list metadata and the scan on the derived route", async () => {
+    const seen: string[] = [];
+    const store = new TracingStore(seen);
+    const duck = {
+      async getCollection(name: string) {
+        seen.push("duckdb getCollection");
+
+        return MemoryStore.prototype.getCollection.call(store, name);
+      },
+      async listRecords(input: Parameters<MemoryStore["listRecords"]>[0]) {
+        seen.push("duckdb listRecords");
+
+        return MemoryStore.prototype.listRecords.call(store, input);
+      },
+      async aggregateRecords(input: Parameters<MemoryStore["aggregateRecords"]>[0]) {
+        seen.push("duckdb aggregateRecords");
+
+        return MemoryStore.prototype.aggregateRecords.call(store, input);
+      },
+    };
+    const registry = new EngineRegistry();
+
+    registry.register("postgres", store, postgresStoreDescriptor());
+    registry.register("duckdb", duck, duckdbReadDescriptor());
+
+    const catalog = new Catalog(registry, "postgres");
+
+    await store.createCollection("orders", { status: "string" });
+
+    const created = await MemoryStore.prototype.getCollection.call(store, "orders");
+
+    if (created === null) {
+      throw new Error("missing collection");
+    }
+
+    await store.putRecord({
+      collection: "orders",
+      id: "a",
+      data: { status: "paid" },
+      createOnly: false,
+      collectionRevision: created.revision,
+    });
+
+    catalog.publish(catalog.current().generation, {
+      representations: [
+        {
+          engine: "duckdb",
+          collection: "orders",
+          fields: ["status"],
+          schemaVersion: created.revision,
+          sourceGeneration: 1,
+          appliedPosition: "1",
+          manifestVersion: 1,
+        },
+      ],
+    });
+
+    const service = new CollectionService(new Router(registry, catalog));
+    const page = await service.listRecords("orders");
+
+    expect(page.records.map((record) => record.id)).toEqual(["a"]);
+    expect(seen).toEqual(["duckdb getCollection", "duckdb listRecords"]);
+  });
+
+  it("queues a short read behind a long local query", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "lamed-queue-"));
+    const local = await startLocalPostgres(dir);
+
+    try {
+      const store = new PostgresStore({ connectionString: local.connectionString, schema: "app", maxConnections: 1 });
+
+      await store.migrate();
+      await store.createCollection("orders", { status: "string" });
+
+      const held = (
+        store as unknown as {
+          withTransaction(run: (client: { query: (text: string) => Promise<unknown> }) => Promise<void>): Promise<void>;
+        }
+      ).withTransaction(async (client) => {
+        await client.query("SELECT 1");
+        await new Promise((resolve) => setTimeout(resolve, 6_000));
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const started = Date.now();
+
+      await expect(store.getCollection("orders")).resolves.toMatchObject({ name: "orders" });
+      expect(Date.now() - started).toBeGreaterThan(4_000);
+      await held;
+    } finally {
+      await local.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("holds the parquet file for the whole aggregate scan", async () => {
+    const schema = `a${randomBytes(4).toString("hex")}`;
+    const projectionDir = await mkdtemp(join(tmpdir(), "lamed-hold-"));
+    const store = new PostgresStore({ connectionString, schema, pool: pool! });
+
+    await store.migrate();
+
+    const projections = await DuckDbProjection.open(projectionDir, store, { engineId: "duckdb" });
+
+    try {
+      await store.createCollection("orders", { status: "string" });
+
+      const created = await store.getCollection("orders");
+
+      if (created === null) {
+        throw new Error("missing collection");
+      }
+
+      await store.putRecord({
+        collection: "orders",
+        id: "a",
+        data: { status: "paid" },
+        createOnly: false,
+        collectionRevision: created.revision,
+      });
+      await projections.build("orders", ["status"]);
+
+      const internal = projections as unknown as {
+        readers: Map<string, number>;
+        readAggregate: (...args: unknown[]) => Promise<unknown>;
+        aggregateRecords: DuckDbProjection["aggregateRecords"];
+      };
+      const original = internal.readAggregate.bind(projections);
+      let heldDuringScan = false;
+
+      internal.readAggregate = async (...args: unknown[]) => {
+        heldDuringScan = internal.readers.size > 0;
+
+        return original(...args);
+      };
+
+      await internal.aggregateRecords({
+        collection: "orders",
+        collectionRevision: created.revision,
+        filters: [],
+        aggregates: [{ name: "n", op: "count" }],
+      });
+      expect(heldDuringScan).toBe(true);
+      expect(internal.readers.size).toBe(0);
+    } finally {
+      await projections.close();
+      await pool?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await rm(projectionDir, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a second process and other local users for the same data directory", async () => {
     await expect(startLocalPostgres(join(dataDir, "pg"))).rejects.toMatchObject({
       code: "invalid_argument",
@@ -413,6 +716,60 @@ describe("adaptive postgres and duckdb", () => {
     }
   }, 30_000);
 });
+
+class TracingStore extends MemoryStore {
+  constructor(private readonly seen: string[]) {
+    super();
+  }
+
+  override async getCollection(name: string) {
+    this.seen.push("postgres getCollection");
+
+    return super.getCollection(name);
+  }
+
+  override async listRecords(input: Parameters<MemoryStore["listRecords"]>[0]) {
+    this.seen.push("postgres listRecords");
+
+    return super.listRecords(input);
+  }
+
+  override async aggregateRecords(input: Parameters<MemoryStore["aggregateRecords"]>[0]) {
+    this.seen.push("postgres aggregateRecords");
+
+    return super.aggregateRecords(input);
+  }
+}
+
+class RacingStore extends PostgresStore {
+  private armed = false;
+
+  private reads = 0;
+
+  arm(): void {
+    this.armed = true;
+    this.reads = 0;
+  }
+
+  override async getCollection(name: string) {
+    const found = await super.getCollection(name);
+
+    if (!this.armed || name !== "orders") {
+      return found;
+    }
+
+    this.reads += 1;
+
+    if (this.reads === 2 && found !== null) {
+      await super.deleteCollection(name);
+      await super.createCollection(name, { status: "string" });
+
+      return super.getCollection(name);
+    }
+
+    return found;
+  }
+}
 
 function row(status: string, totalCents: number, createdAt: string): {
   status: string;

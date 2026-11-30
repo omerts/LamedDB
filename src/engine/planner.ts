@@ -237,14 +237,13 @@ export class AdaptivePlanner {
       const deletedAt = this.pendingDeletes.get(collection);
 
       if (deletedAt !== undefined) {
+        await this.removeRoute(collection);
         this.pendingDeletes.delete(collection);
         const state = this.collections.get(collection);
 
         if (state === undefined || state.born <= deletedAt) {
           this.collections.delete(collection);
         }
-
-        await this.removeRoute(collection);
 
         if (this.collections.get(collection) === undefined) {
           continue;

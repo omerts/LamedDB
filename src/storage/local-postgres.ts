@@ -1,5 +1,6 @@
-import { chmod, mkdir, open, readFile, rm, unlink } from "node:fs/promises";
-import { unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmod, link, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { PGlite } from "@electric-sql/pglite";
@@ -39,24 +40,20 @@ export async function startLocalPostgres(dataDir: string): Promise<LocalPostgres
   const release = await acquireDirectory(join(dataDir, ".lameddb.lock"));
   const socketDir = join(dataDir, "sock");
   const socketPath = join(socketDir, ".s.PGSQL.5432");
-
-  if (socketPath.length > MAX_SOCKET_PATH) {
-    release();
-
-    throw new LamedError(
-      "invalid_argument",
-      "Local database directory path is too long for a private socket. Set LAMEDDB_DATA_DIR to a shorter path.",
-      { parameter: "dataDir" },
-    );
-  }
-
-  await mkdir(socketDir, { recursive: true, mode: 0o700 });
-  await rm(socketPath, { force: true });
-
   let db: PGlite | undefined;
   let server: PGLiteSocketServer | undefined;
 
   try {
+    if (socketPath.length > MAX_SOCKET_PATH) {
+      throw new LamedError(
+        "invalid_argument",
+        "Local database directory path is too long for a private socket. Set LAMEDDB_DATA_DIR to a shorter path.",
+        { parameter: "dataDir" },
+      );
+    }
+
+    await mkdir(socketDir, { recursive: true, mode: 0o700 });
+    await rm(socketPath, { force: true });
     db = await PGlite.create(dataDir);
     server = new PGLiteSocketServer({
       db,
@@ -131,21 +128,27 @@ export async function startLocalPostgres(dataDir: string): Promise<LocalPostgres
  * A lock whose process is gone is taken over. A live process keeps the directory.
  */
 async function acquireDirectory(lockPath: string): Promise<() => void> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const handle = await open(lockPath, "wx", 0o600);
+  const staged = `${lockPath}.${process.pid}.${randomBytes(4).toString("hex")}.claim`;
 
-      await handle.writeFile(String(process.pid));
-      await handle.close();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await writeFile(staged, String(process.pid), { mode: 0o600 });
+
+    try {
+      await link(staged, lockPath);
+      await unlink(staged).catch(() => undefined);
 
       return () => {
         try {
-          unlinkSync(lockPath);
+          if (readFileSync(lockPath, "utf8").trim() === String(process.pid)) {
+            unlinkSync(lockPath);
+          }
         } catch {
           // A crash already removed it, or this process already closed.
         }
       };
     } catch (error) {
+      await unlink(staged).catch(() => undefined);
+
       if (!isAlreadyExists(error)) {
         throw new LamedError("internal", "Could not start the local database.");
       }
@@ -161,7 +164,7 @@ async function acquireDirectory(lockPath: string): Promise<() => void> {
       try {
         await unlink(lockPath);
       } catch {
-        // The next attempt creates the lock, or reports that it is still held.
+        // The next attempt links the claim, or reports that the lock is still held.
       }
     }
   }

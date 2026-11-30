@@ -123,6 +123,11 @@ export class PostgresStore implements Store {
 
   private readonly maxChangeLogEntries: number;
 
+  private readonly maxConnections: number;
+
+  /** Serializes use of the single local connection so a long job does not time out later requests. */
+  private turn: Promise<void> = Promise.resolve();
+
   /** Field names that have an automatic equality index, keyed by collection. */
   private readonly adaptiveFields = new Map<string, Map<string, string>>();
 
@@ -152,6 +157,7 @@ export class PostgresStore implements Store {
     this.idempotencyTtlMs = parsed.idempotencyTtlMs;
     this.maxIdempotencyKeys = parsed.maxIdempotencyKeys;
     this.maxChangeLogEntries = parsed.maxChangeLogEntries;
+    this.maxConnections = parsed.maxConnections;
 
     if (parsed.pool === undefined) {
       this.pool = openPool(parsed.connectionString, parsed.maxConnections);
@@ -298,23 +304,15 @@ export class PostgresStore implements Store {
   }
 
   private async idempotencyOrderIndexState(): Promise<"valid" | "invalid" | "missing"> {
-    let rows: { valid: boolean }[];
-
-    try {
-      const result = await this.pool.query<{ valid: boolean }>(
-        `SELECT index_entry.indisvalid AS valid
-         FROM pg_class AS index_rel
-         JOIN pg_namespace AS namespace ON namespace.oid = index_rel.relnamespace
-         JOIN pg_index AS index_entry ON index_entry.indexrelid = index_rel.oid
-         WHERE namespace.nspname = $1
-           AND index_rel.relname = $2`,
-        [this.schemaName, "idempotency_stored_at_seq"],
-      );
-
-      rows = result.rows;
-    } catch (error) {
-      throw redact(error, this.connectionString);
-    }
+    const rows = await this.rowsFromPool<{ valid: boolean }>(
+      `SELECT index_entry.indisvalid AS valid
+       FROM pg_class AS index_rel
+       JOIN pg_namespace AS namespace ON namespace.oid = index_rel.relnamespace
+       JOIN pg_index AS index_entry ON index_entry.indexrelid = index_rel.oid
+       WHERE namespace.nspname = $1
+         AND index_rel.relname = $2`,
+      [this.schemaName, "idempotency_stored_at_seq"],
+    );
 
     const row = rows[0];
 
@@ -326,11 +324,13 @@ export class PostgresStore implements Store {
   }
 
   private async queryAutocommit(text: string): Promise<void> {
-    try {
-      await this.pool.query(text);
-    } catch (error) {
-      throw redact(error, this.connectionString);
-    }
+    await this.oneAtATime(async () => {
+      try {
+        await this.pool.query(text);
+      } catch (error) {
+        throw redact(error, this.connectionString);
+      }
+    });
   }
 
   /** Close the pool this store opened. A shared pool is left running. */
@@ -579,6 +579,10 @@ export class PostgresStore implements Store {
    * `head` is the last committed position, or 0 when nothing has been committed.
    */
   async readSnapshot(collection: string): Promise<CollectionSnapshot> {
+    return this.oneAtATime(async () => this.readSnapshotNow(collection));
+  }
+
+  private async readSnapshotNow(collection: string): Promise<CollectionSnapshot> {
     const name = parseCollectionName(collection);
     const client = await this.connect();
 
@@ -648,6 +652,15 @@ export class PostgresStore implements Store {
    * should use the authoritative scan. An expired or gapped log throws `position_expired`.
    */
   async readChangeTail(
+    collection: string,
+    collectionRevision: number,
+    afterPosition: number,
+    limits: { maxKeys: number; maxBytes: number },
+  ): Promise<ChangeTail> {
+    return this.oneAtATime(() => this.readChangeTailNow(collection, collectionRevision, afterPosition, limits));
+  }
+
+  private async readChangeTailNow(
     collection: string,
     collectionRevision: number,
     afterPosition: number,
@@ -1357,6 +1370,35 @@ export class PostgresStore implements Store {
   }
 
   private async withTransaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
+    return this.oneAtATime(() => this.withTransactionNow(run));
+  }
+
+  /**
+   * When this store owns the only connection, later requests wait here instead of
+   * failing the pool's connect timeout while a snapshot or index build is running.
+   * The connection is released before a projection build writes Parquet.
+   */
+  private async oneAtATime<T>(run: () => Promise<T>): Promise<T> {
+    if (this.maxConnections !== 1 || !this.ownsPool) {
+      return run();
+    }
+
+    const previous = this.turn;
+    let release: () => void = () => {};
+
+    this.turn = new Promise((resolve) => {
+      release = resolve;
+    });
+    await previous;
+
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  private async withTransactionNow<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.connect();
 
     try {
@@ -1400,13 +1442,15 @@ export class PostgresStore implements Store {
   }
 
   private async rowsFromPool<T extends QueryResultRow>(text: string, values: unknown[]): Promise<T[]> {
-    try {
-      const result = await this.pool.query<T>(text, values);
+    return this.oneAtATime(async () => {
+      try {
+        const result = await this.pool.query<T>(text, values);
 
-      return result.rows;
-    } catch (error) {
-      throw redact(error, this.connectionString);
-    }
+        return result.rows;
+      } catch (error) {
+        throw redact(error, this.connectionString);
+      }
+    });
   }
 }
 

@@ -231,19 +231,8 @@ export class CollectionService {
     const collection = found;
     const query = parseListQuery(options, collection);
 
-    if (route.engineId !== writer.engineId) {
-      const covered = this.router.selectRead(writer, {
-        operation: "listRecords",
-        schemaVersion: collection.revision,
-        declaredFields: Object.keys(collection.fields),
-        referencedFields: referencedFields(query.filters, [query.sort.field]),
-        needsOrdering: query.sort.field !== "id",
-        fullRecord: true,
-      });
-
-      if (covered.engineId !== route.engineId) {
-        throw new RouteFallback();
-      }
+    if (route.engineId !== writer.engineId && !representationCovers(route, collection, referencedFields(query.filters, [query.sort.field]), true)) {
+      throw new RouteFallback();
     }
 
     this.onRoute?.(route);
@@ -322,19 +311,8 @@ export class CollectionService {
     const parsed = parseAggregateQuery(query, collection);
     const aggregateFields = parsed.aggregates.flatMap((spec) => (spec.field === undefined ? [] : [spec.field]));
 
-    if (route.engineId !== writer.engineId) {
-      const covered = this.router.selectRead(writer, {
-        operation: "aggregateRecords",
-        schemaVersion: collection.revision,
-        declaredFields: Object.keys(collection.fields),
-        referencedFields: referencedFields(parsed.filters, aggregateFields),
-        needsOrdering: false,
-        fullRecord: false,
-      });
-
-      if (covered.engineId !== route.engineId) {
-        throw new RouteFallback();
-      }
+    if (route.engineId !== writer.engineId && !representationCovers(route, collection, referencedFields(parsed.filters, aggregateFields), false)) {
+      throw new RouteFallback();
     }
 
     this.onRoute?.(route);
@@ -533,6 +511,49 @@ function parseServiceOptions(options: unknown): CollectionServiceOptions {
   }
 
   return parsed;
+}
+
+function representationCovers(
+  route: ResolvedRoute,
+  collection: CollectionState,
+  referenced: readonly string[],
+  fullRecord: boolean,
+): boolean {
+  const representation = route.representations.find((candidate) => {
+    return (
+      candidate.engine === route.engineId &&
+      candidate.collection === collection.name &&
+      candidate.schemaVersion === collection.revision &&
+      candidate.appliedPosition !== undefined &&
+      candidate.manifestVersion !== undefined
+    );
+  });
+
+  if (representation === undefined) {
+    return false;
+  }
+
+  const required = new Set<string>();
+
+  if (fullRecord) {
+    for (const field of Object.keys(collection.fields)) {
+      required.add(field);
+    }
+  }
+
+  for (const field of referenced) {
+    if (field !== "id") {
+      required.add(field);
+    }
+  }
+
+  for (const field of required) {
+    if (!representation.fields.includes(field)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function referencedFields(filters: readonly RecordFilter[], extra: readonly string[]): string[] {

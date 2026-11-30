@@ -300,7 +300,7 @@ export class DuckDbProjection {
     }
 
     if (manifest === undefined || manifest.databaseId !== this.databaseId) {
-      return null;
+      throw new RouteFallback(true);
     }
 
     const live = await this.authority.getCollection(collection);
@@ -313,45 +313,74 @@ export class DuckDbProjection {
   }
 
   async listRecords(input: ListRecordsInput): Promise<ListRecordsResult> {
-    const records = await this.reconcile(input.collection, input.collectionRevision, input.filters);
-    const matching = records.filter((record) => matchesFilters(record, input.filters));
+    const prepared = await this.readContext(input.collection, input.collectionRevision);
 
-    matching.sort((left, right) => compareRecords(left, right, input.sort));
+    try {
+      if (prepared.keys.length === 0 && input.after === undefined && Number.isSafeInteger(input.limit) && input.limit > 0) {
+        const page = await this.withRead(() =>
+          this.readFiltered(prepared.file, input.filters, [], {
+            sort: input.sort,
+            limit: input.limit + 1,
+            fields: prepared.fields,
+          }),
+        );
+        const matching = page.filter((record) => matchesFilters(record, input.filters));
 
-    const after = input.after;
-    const remaining = after === undefined ? matching : matching.filter((record) => isAfter(record, after, input.sort));
+        if (matching.length === page.length) {
+          return {
+            records: matching.slice(0, input.limit).map(cloneRecord),
+            hasMore: matching.length > input.limit,
+          };
+        }
+      }
 
-    return {
-      records: remaining.slice(0, input.limit).map(cloneRecord),
-      hasMore: remaining.length > input.limit,
-    };
+      const records = await this.reconcilePrepared(prepared, input.filters);
+      const matching = records.filter((record) => matchesFilters(record, input.filters));
+
+      matching.sort((left, right) => compareRecords(left, right, input.sort));
+
+      const after = input.after;
+      const remaining = after === undefined ? matching : matching.filter((record) => isAfter(record, after, input.sort));
+
+      return {
+        records: remaining.slice(0, input.limit).map(cloneRecord),
+        hasMore: remaining.length > input.limit,
+      };
+    } finally {
+      await prepared.release();
+    }
   }
 
   async aggregateRecords(input: AggregateRecordsInput): Promise<AggregateRecordsResult> {
     const prepared = await this.readContext(input.collection, input.collectionRevision);
-    const tailRecords = prepared.keys.flatMap((key) => (key.record === null ? [] : [key.record]));
-    const tail = computeAggregates(tailRecords, input.filters, input.aggregates);
-    let scanned: SqlAggregate;
 
     try {
-      scanned = await this.withRead(() =>
-        this.readAggregate(
-          prepared.file,
-          input.filters,
-          prepared.keys.map((key) => key.id),
-          input.aggregates,
-          prepared.fields,
-        ),
-      );
-    } catch (error) {
-      if (error instanceof RouteFallback) {
-        throw error;
+      const tailRecords = prepared.keys.flatMap((key) => (key.record === null ? [] : [key.record]));
+      const tail = computeAggregates(tailRecords, input.filters, input.aggregates);
+      let scanned: SqlAggregate;
+
+      try {
+        scanned = await this.withRead(() =>
+          this.readAggregate(
+            prepared.file,
+            input.filters,
+            prepared.keys.map((key) => key.id),
+            input.aggregates,
+            prepared.fields,
+          ),
+        );
+      } catch (error) {
+        if (error instanceof RouteFallback) {
+          throw error;
+        }
+
+        throw new RouteFallback(true);
       }
 
-      throw new RouteFallback(true);
+      return { groups: [mergeAggregateGroup(scanned, tail, input.aggregates, prepared.fields)] };
+    } finally {
+      await prepared.release();
     }
-
-    return { groups: [mergeAggregateGroup(scanned, tail, input.aggregates, prepared.fields)] };
   }
 
   async close(): Promise<void> {
@@ -366,7 +395,12 @@ export class DuckDbProjection {
   private async readContext(
     collection: string,
     collectionRevision: number,
-  ): Promise<{ file: string; fields: FieldMap; keys: { id: string; record: RecordEnvelope | null }[] }> {
+  ): Promise<{
+    file: string;
+    fields: FieldMap;
+    keys: { id: string; record: RecordEnvelope | null }[];
+    release: () => Promise<void>;
+  }> {
     const name = parseCollectionName(collection);
 
     if (!Number.isSafeInteger(collectionRevision) || collectionRevision < 0) {
@@ -416,23 +450,32 @@ export class DuckDbProjection {
 
     const live = await this.authority.getCollection(name);
 
-    if (live === null) {
+    if (live === null || live.revision !== collectionRevision) {
       throw new RouteFallback(true);
     }
 
-    return { file: this.parquetPath(manifest), fields: live.fields, keys: tail.keys };
+    const file = this.parquetPath(manifest);
+
+    this.hold(file);
+
+    return {
+      file,
+      fields: live.fields,
+      keys: tail.keys,
+      release: async () => {
+        this.release(file);
+        await this.sweep();
+      },
+    };
   }
 
-  private async reconcile(
-    collection: string,
-    collectionRevision: number,
+  private async reconcilePrepared(
+    prepared: { file: string; keys: { id: string; record: RecordEnvelope | null }[] },
     filters: readonly RecordFilter[],
   ): Promise<RecordEnvelope[]> {
-    const prepared = await this.readContext(collection, collectionRevision);
     const file = prepared.file;
     const tail = { keys: prepared.keys };
     const changedIds = tail.keys.map((key) => key.id);
-    this.hold(file);
 
     let scanned: RecordEnvelope[];
 
@@ -444,9 +487,6 @@ export class DuckDbProjection {
       }
 
       throw new RouteFallback(true);
-    } finally {
-      this.release(file);
-      await this.sweep();
     }
 
     const byId = new Map(scanned.filter((record) => !changedIds.includes(record.id)).map((record) => [record.id, record]));
@@ -633,11 +673,13 @@ export class DuckDbProjection {
     file: string,
     filters: readonly RecordFilter[],
     excludeIds: readonly string[],
+    page?: { sort: ListRecordsInput["sort"]; limit: number; fields: FieldMap },
   ): Promise<RecordEnvelope[]> {
     const params: (string | number)[] = [];
     const where = sqlWhere(filters, excludeIds, params);
+    const order = page === undefined ? "" : ` ORDER BY ${sqlOrder(page.sort, page.fields)} LIMIT ${page.limit}`;
     const reader = await this.reader.runAndReadAll(
-      `SELECT id, version, data FROM read_parquet(${sqlLiteral(file)}) WHERE ${where}`,
+      `SELECT id, version, data FROM read_parquet(${sqlLiteral(file)}) WHERE ${where}${order}`,
       params,
     );
     return rowsToRecords(reader.getRowObjectsJson());
@@ -933,12 +975,40 @@ function sqlIdPredicate(filter: RecordFilter, params: (string | number)[]): stri
   throw new RouteFallback(true);
 }
 
+function sqlOrder(sort: ListRecordsInput["sort"], fields: FieldMap): string {
+  const direction = sort.direction === "desc" ? "DESC" : "ASC";
+  const nulls = sort.direction === "desc" ? "NULLS LAST" : "NULLS FIRST";
+
+  if (sort.field === "id") {
+    return sort.direction === "desc" ? "id DESC" : "id ASC";
+  }
+
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(sort.field)) {
+    throw new RouteFallback(true);
+  }
+
+  const value =
+    fields[sort.field] === "integer"
+      ? `TRY_CAST(json_extract_string(data, '$.${sort.field}') AS BIGINT)`
+      : `json_extract_string(data, '$.${sort.field}')`;
+
+  return `${value} ${direction} ${nulls}, id ASC`;
+}
+
 function sqlAggregateValue(spec: AggregateSpec, fields: FieldMap): string {
   if (spec.op === "count") {
     return "count(*)::VARCHAR";
   }
 
   const field = spec.field;
+
+  if (field === "id") {
+    if (spec.op !== "min" && spec.op !== "max") {
+      throw new RouteFallback(true);
+    }
+
+    return `${spec.op}(id)::VARCHAR`;
+  }
 
   if (field === undefined || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(field)) {
     throw new RouteFallback(true);
@@ -978,14 +1048,27 @@ function mergeAggregateGroup(
   specs: readonly AggregateSpec[],
   fields: FieldMap,
 ): AggregateGroup {
-  const group: AggregateGroup = { key: {} };
+  const group = Object.create(null) as AggregateGroup;
+
+  Object.defineProperty(group, "key", {
+    value: {},
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 
   specs.forEach((spec, index) => {
     const sqlValue = scanned.values[index] ?? null;
-    const tailValue = tail[spec.name];
-    const integer = spec.field !== undefined && fields[spec.field] === "integer";
+    const tailProperty = Object.getOwnPropertyDescriptor(tail, spec.name);
+    const tailValue = tailProperty !== undefined && "value" in tailProperty ? tailProperty.value : undefined;
+    const integer = spec.field !== undefined && spec.field !== "id" && fields[spec.field] === "integer";
 
-    group[spec.name] = mergeAggregateValue(spec.op, sqlValue, tailValue, integer);
+    Object.defineProperty(group, spec.name, {
+      value: mergeAggregateValue(spec.op, sqlValue, tailValue, integer),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   });
 
   return group;

@@ -40,7 +40,7 @@ Set `LAMEDDB_API_KEYS` to one or more comma-separated API keys before starting t
 
 `GET /health` is the one route that needs no key. It returns `200` with `{"status":"ok"}` and nothing else, so load balancers and uptime checks can call it. `/health` rejects `If-Match`, `If-None-Match`, `Idempotency-Key`, a query parameter and a request body with `400`. Any other method on `/health` needs a key and returns `405`.
 
-`npm run build` writes `dist/`. `npm start` builds `dist/` when it is missing or older than `src/`, then runs the compiled server. It requires the same `LAMEDDB_API_KEYS`.
+`npm run build` writes `dist/`. `npm start` rebuilds `dist/` when a source file, `tsconfig.json`, or a missing compiled module is newer than its output, then runs the compiled server. It requires the same `LAMEDDB_API_KEYS`. When TypeScript is not installed it runs the existing `dist/` and fails only when that build is missing. Stopping `npm start` stops the server.
 
 ## PostgreSQL
 
