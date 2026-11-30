@@ -2,11 +2,13 @@ import { Router, routerForStore, type ResolvedRoute } from "../engine/router.js"
 import type { EngineOperation, EngineStore } from "../engine/registry.js";
 import { LamedError } from "../errors.js";
 import { parseAggregateBody, parseAggregateQuery } from "./aggregate-query.js";
+import { encodeChangePosition, parseChangeQuery } from "./change-query.js";
 import { encodeCursor, parseListQuery } from "./list-query.js";
 import { fieldValue } from "../storage/query.js";
 import type { CollectionState, IdempotentPut, Store } from "../storage/store.js";
 import type {
   AggregateResult,
+  ChangeResult,
   CollectionInfo,
   JsonObject,
   JsonValue,
@@ -204,6 +206,36 @@ export class CollectionService {
       filters: parsed.filters,
       aggregates: parsed.aggregates,
     });
+  }
+
+  /**
+   * One page of the committed change log. `options` is the wire form: `after` and `limit`
+   * as strings. The page is one store call, so the window and the entries match.
+   */
+  async listChanges(name: string, options?: unknown): Promise<ChangeResult> {
+    const collectionName = parseCollectionName(name);
+
+    const route = this.open("listChanges", collectionName, ["getCollection"]);
+    const collection = await this.requireCollection(route, collectionName);
+    const query = parseChangeQuery(options, collection);
+
+    const page = await requireMethod(route, "listChanges")({
+      collection: collectionName,
+      collectionRevision: collection.revision,
+      limit: query.limit,
+      ...(query.after !== undefined ? { after: query.after } : {}),
+    });
+
+    return {
+      changes: page.changes.map((change) => ({
+        position: encodeChangePosition(collection, change.position),
+        type: change.type,
+        id: change.id,
+        version: change.version,
+        time: change.time,
+      })),
+      nextPosition: encodeChangePosition(collection, page.nextPosition),
+    };
   }
 
   private open(

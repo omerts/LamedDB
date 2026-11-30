@@ -6,27 +6,26 @@ import type { AliasMap, CollectionInfo, FieldMap, FieldType, JsonObject, RecordE
 import { assertNoEmbeddedNul, parseDeleteRecordOptions, parsePostgresStoreOptions } from "../validate.js";
 import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
 import {
+  assertChangeWindow,
+  prepareChangeRead,
   recordForDelete,
+  resumePosition,
   type AggregateRecordsInput,
   type AggregateRecordsResult,
   type CollectionState,
   type DeleteRecordOptions,
   type IdempotentPut,
+  type ListChangesInput,
+  type ListChangesResult,
   type ListRecordsInput,
   type ListRecordsResult,
   type PutRecordInput,
   type PutRecordResult,
   type Store,
+  type StoredChange,
 } from "./store.js";
 
-/** One committed put or delete. Position increases by 1 for each committed mutation in the collection. */
-export interface StoredChange {
-  position: number;
-  type: "put" | "delete";
-  id: string;
-  version: number;
-  time: number;
-}
+export type { StoredChange };
 
 export interface PostgresStoreOptions {
   /** PostgreSQL connection URL. Never copied into an error or a log line. */
@@ -41,6 +40,8 @@ export interface PostgresStoreOptions {
   idempotencyTtlMs?: number;
   /** How many keys one collection keeps. The oldest is dropped past this. */
   maxIdempotencyKeys?: number;
+  /** How many committed changes one collection keeps. The oldest positions are dropped past this. */
+  maxChangeLogEntries?: number;
 }
 
 interface LiveKey {
@@ -52,7 +53,8 @@ interface LiveKey {
 /**
  * Durable store on PostgreSQL.
  * A collection row lock makes the version check, the write, the change-log append,
- * and the idempotency update one transaction, so concurrent writers cannot both commit.
+ * the retention trim, and the idempotency update one transaction, so concurrent
+ * writers cannot both commit or take the same position.
  * `migrate` creates the schema and can run more than once.
  * Listing reads one statement, then applies the same filter and sort rules as `MemoryStore`.
  */
@@ -89,6 +91,8 @@ export class PostgresStore implements Store {
 
   private readonly maxIdempotencyKeys: number;
 
+  private readonly maxChangeLogEntries: number;
+
   constructor(options: PostgresStoreOptions) {
     const parsed = parsePostgresStoreOptions(options);
 
@@ -107,6 +111,7 @@ export class PostgresStore implements Store {
     this.now = parsed.now;
     this.idempotencyTtlMs = parsed.idempotencyTtlMs;
     this.maxIdempotencyKeys = parsed.maxIdempotencyKeys;
+    this.maxChangeLogEntries = parsed.maxChangeLogEntries;
 
     if (parsed.pool === undefined) {
       this.pool = openPool(parsed.connectionString);
@@ -525,30 +530,62 @@ export class PostgresStore implements Store {
     return records;
   }
 
-  /** Committed changes for one collection, oldest first. A missing collection is `not_found`. */
-  async listChanges(collection: string): Promise<StoredChange[]> {
+  /**
+   * One statement, so the retention check and the page see the same committed snapshot.
+   * A missing collection, or a different revision, is `not_found`.
+   */
+  async listChanges(input: ListChangesInput): Promise<ListChangesResult> {
+    const read = prepareChangeRead(input);
     const rows = await this.rowsFromPool<{
+      revision: string;
+      next_change: string;
+      oldest: string | null;
       log_position: string | null;
       change_type: string | null;
       record_id: string | null;
       version: string | null;
       at_ms: string | null;
     }>(
-      `SELECT ch.log_position::text AS log_position,
-              ch.change_type,
-              ch.record_id,
-              ch.version::text AS version,
-              ch.at_ms::text AS at_ms
+      `SELECT c.revision::text AS revision,
+              c.next_change::text AS next_change,
+              bounds.oldest AS oldest,
+              page.log_position::text AS log_position,
+              page.change_type AS change_type,
+              page.record_id AS record_id,
+              page.version::text AS version,
+              page.at_ms::text AS at_ms
        FROM ${this.collections} AS c
-       LEFT JOIN ${this.changes} AS ch ON ch.collection = c.name
+       LEFT JOIN LATERAL (
+         SELECT MIN(ch.log_position)::text AS oldest
+         FROM ${this.changes} AS ch
+         WHERE ch.collection = c.name
+       ) AS bounds ON true
+       LEFT JOIN LATERAL (
+         SELECT ch.log_position, ch.change_type, ch.record_id, ch.version, ch.at_ms
+         FROM ${this.changes} AS ch
+         WHERE ch.collection = c.name
+           AND ($2::bigint IS NULL OR ch.log_position > $2::bigint)
+         ORDER BY ch.log_position ASC
+         LIMIT $3::integer
+       ) AS page ON true
        WHERE c.name = $1
-       ORDER BY ch.log_position ASC`,
-      [collection],
+       ORDER BY page.log_position ASC NULLS FIRST`,
+      [input.collection, read.after === undefined ? null : read.after, read.limit],
     );
+    const first = rows[0];
 
-    if (rows.length === 0) {
-      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+    if (first === undefined) {
+      throw new LamedError("not_found", `Collection "${input.collection}" does not exist.`);
     }
+
+    if (readInteger(first.revision, "revision") !== input.collectionRevision) {
+      throw new LamedError("not_found", `Collection "${input.collection}" does not exist.`);
+    }
+
+    const tail = readInteger(first.next_change, "position");
+    const oldest = first.oldest === null ? undefined : readInteger(first.oldest, "position");
+
+    assertChangeWindow(read.after, oldest, tail);
 
     const changes: StoredChange[] = [];
 
@@ -570,7 +607,10 @@ export class PostgresStore implements Store {
       });
     }
 
-    return changes;
+    return {
+      changes,
+      nextPosition: resumePosition(read.after, changes, tail),
+    };
   }
 
   /**
@@ -702,6 +742,13 @@ export class PostgresStore implements Store {
       `INSERT INTO ${this.changes} (collection, log_position, change_type, record_id, version, at_ms)
        VALUES ($1, $2::bigint, $3, $4, $5, $6)`,
       [collection, position, type, id, version, time],
+    );
+    // Drop only the prefix that falls outside the cap. One range delete, in this transaction.
+    await client.query(
+      `DELETE FROM ${this.changes}
+       WHERE collection = $1
+         AND log_position <= $2::bigint - $3::bigint`,
+      [collection, position, this.maxChangeLogEntries],
     );
   }
 

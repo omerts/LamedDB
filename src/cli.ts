@@ -5,14 +5,15 @@ import { CollectionService } from "./collections/service.js";
 import { listen, type ListenOptions } from "./http/server.js";
 import { MemoryStore } from "./storage/memory-store.js";
 import { PostgresStore } from "./storage/postgres-store.js";
-import { apiKeysFromEnv, databaseUrlFromEnv, idempotencyRetentionFromEnv } from "./validate.js";
+import { apiKeysFromEnv, changeLogMaxFromEnv, databaseUrlFromEnv, idempotencyRetentionFromEnv } from "./validate.js";
 
 const port = readPort(process.env.PORT);
 const host = process.env.HOST ?? "127.0.0.1";
 const retention = idempotencyRetentionFromEnv(process.env);
+const maxChangeLogEntries = changeLogMaxFromEnv(process.env);
 const apiKeys = apiKeysFromEnv(process.env);
 const databaseUrl = databaseUrlFromEnv(process.env);
-const backend = await openBackend(databaseUrl, retention);
+const backend = await openBackend(databaseUrl, retention, maxChangeLogEntries);
 
 const listenOptions: ListenOptions = { port, host, apiKeys };
 
@@ -50,11 +51,12 @@ type OpenBackend =
 async function openBackend(
   databaseUrl: string | undefined,
   retention: { idempotencyTtlMs: number; maxIdempotencyKeys: number },
+  maxChangeLogEntries: number,
 ): Promise<OpenBackend> {
   if (databaseUrl === undefined) {
     return {
       kind: "memory",
-      store: new MemoryStore(retention),
+      store: new MemoryStore({ ...retention, maxChangeLogEntries }),
       close: async () => {},
     };
   }
@@ -66,6 +68,7 @@ async function openBackend(
       connectionString: databaseUrl,
       idempotencyTtlMs: retention.idempotencyTtlMs,
       maxIdempotencyKeys: retention.maxIdempotencyKeys,
+      maxChangeLogEntries,
     });
     await store.migrate();
   } catch {

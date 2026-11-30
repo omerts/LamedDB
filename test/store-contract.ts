@@ -2,15 +2,19 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { LamedError } from "../src/errors.js";
 import { fieldValue } from "../src/storage/query.js";
-import type {
-  AggregateRecordsResult,
-  CollectionState,
-  DeleteRecordOptions,
-  ListRecordsInput,
-  ListRecordsResult,
-  PutRecordInput,
-  PutRecordResult,
-  Store,
+import {
+  MAX_CHANGE_READ_LIMIT,
+  type AggregateRecordsResult,
+  type CollectionState,
+  type DeleteRecordOptions,
+  type ListChangesInput,
+  type ListChangesResult,
+  type ListRecordsInput,
+  type ListRecordsResult,
+  type PutRecordInput,
+  type PutRecordResult,
+  type Store,
+  type StoredChange,
 } from "../src/storage/store.js";
 import type { AliasMap, ErrorCode, FieldMap, FieldType, JsonObject, JsonValue, RecordEnvelope } from "../src/index.js";
 import type { AggregateSpec, ListPosition, RecordFilter, RecordSort } from "../src/storage/query.js";
@@ -23,6 +27,7 @@ export interface StoreContractOptions {
   now?: () => number;
   idempotencyTtlMs?: number;
   maxIdempotencyKeys?: number;
+  maxChangeLogEntries?: number;
 }
 
 const TTL_MS = 1_000;
@@ -34,6 +39,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   already_exists: 409,
   idempotency_conflict: 409,
   precondition_failed: 412,
+  position_expired: 410,
   method_not_allowed: 405,
   internal: 500,
 };
@@ -1462,6 +1468,263 @@ export function runStoreContract(
         expect((await store.getCollection("tickets"))?.revision).toBe(tickets.revision);
       });
     });
+
+    describe("change log", () => {
+      it("appends one entry for a create, a replace, and a delete, in commit order", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+
+        clock.millis = 10;
+        await put(store, orders, "a", { status: "open" });
+        clock.millis = 20;
+        await put(store, orders, "a", { status: "paid" });
+        clock.millis = 30;
+        expect(await store.deleteRecord("orders", "a")).toBe(true);
+
+        const page = await changes(store, orders, { limit: 10 });
+
+        expect(page.changes).toEqual([
+          { position: 1, type: "put", id: "a", version: 1, time: 10 },
+          { position: 2, type: "put", id: "a", version: 2, time: 20 },
+          { position: 3, type: "delete", id: "a", version: 2, time: 30 },
+        ] satisfies StoredChange[]);
+        expect(page.nextPosition).toBe(3);
+        expect(Object.keys(page.changes[0] ?? {}).sort()).toEqual(["id", "position", "time", "type", "version"]);
+      });
+
+      it("appends nothing for a replay, a conflict, a precondition failure, or an invalid put", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const key = { key: "once", fingerprint: "open" };
+
+        clock.millis = 10;
+        const created = await put(store, orders, "a", { status: "open" }, { idempotency: key });
+        const before = await changes(store, orders, { limit: 10 });
+
+        clock.millis = 80;
+        expect(await put(store, orders, "a", { status: "open" }, { idempotency: key })).toEqual(created);
+        await expect(
+          put(store, orders, "a", { status: "paid" }, { idempotency: { key: "once", fingerprint: "paid" } }),
+        ).rejects.toMatchObject(rejection("idempotency_conflict"));
+        await expect(put(store, orders, "a", { status: "paid" }, { ifVersion: 9 })).rejects.toMatchObject(
+          rejection("precondition_failed"),
+        );
+        await expect(
+          put(store, orders, "b", { status: "open" }, { createOnly: true, ifVersion: 1 }),
+        ).rejects.toMatchObject(rejection("invalid_argument"));
+        await expect(store.deleteRecord("orders", "a", { ifVersion: 4 })).rejects.toMatchObject(
+          rejection("precondition_failed"),
+        );
+        expect(await store.deleteRecord("orders", "missing")).toBe(false);
+        await expect(store.createCollection("orders", { status: "string" })).rejects.toMatchObject(
+          rejection("already_exists"),
+        );
+
+        expect(await changes(store, orders, { limit: 10 })).toEqual(before);
+        expect(await store.getRecord("orders", "a")).toEqual(created.record);
+        expect(before.changes).toEqual([{ position: 1, type: "put", id: "a", version: 1, time: 10 }]);
+      });
+
+      it("returns only newer entries when reading after nextPosition while writes commit", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const seen: StoredChange[] = [];
+        let after: number | undefined;
+
+        for (let index = 0; index < 5; index += 1) {
+          clock.millis = 100 + index;
+          await put(store, orders, `id-${index}`, { status: "open" });
+
+          if (index === 2) {
+            clock.millis = 150;
+            await put(store, orders, "id-0", { status: "paid" });
+          }
+
+          const page = await changes(store, orders, { ...(after === undefined ? {} : { after }), limit: 1 });
+
+          for (const change of page.changes) {
+            expect(change.position).toBeGreaterThan(after ?? 0);
+            expect(seen.some((item) => item.position === change.position)).toBe(false);
+            seen.push(change);
+          }
+
+          after = page.nextPosition;
+        }
+
+        while (seen.length < 6) {
+          const page = await changes(store, orders, { ...(after === undefined ? {} : { after }), limit: 2 });
+
+          expect(page.changes.length).toBeGreaterThan(0);
+
+          for (const change of page.changes) {
+            expect(change.position).toBeGreaterThan(after ?? 0);
+            expect(seen.some((item) => item.position === change.position)).toBe(false);
+            seen.push(change);
+          }
+
+          after = page.nextPosition;
+        }
+
+        const done = await changes(store, orders, { ...(after === undefined ? {} : { after }), limit: 10 });
+
+        expect(done.changes).toEqual([]);
+        expect(done.nextPosition).toBe(after);
+        expect(seen.map((change) => [change.position, change.id, change.version, change.type])).toEqual([
+          [1, "id-0", 1, "put"],
+          [2, "id-1", 1, "put"],
+          [3, "id-2", 1, "put"],
+          [4, "id-0", 2, "put"],
+          [5, "id-3", 1, "put"],
+          [6, "id-4", 1, "put"],
+        ]);
+      });
+
+      it("gives concurrent puts distinct increasing positions", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+
+        await Promise.all([
+          put(store, orders, "a", { status: "open" }),
+          put(store, orders, "b", { status: "open" }),
+          put(store, orders, "c", { status: "open" }),
+        ]);
+
+        const page = await changes(store, orders, { limit: 10 });
+        const first = page.changes[0];
+
+        if (first === undefined) {
+          throw new Error("expected a committed change");
+        }
+
+        expect(page.changes.map((change) => change.position)).toEqual([1, 2, 3]);
+        expect(new Set(page.changes.map((change) => change.id))).toEqual(new Set(["a", "b", "c"]));
+        expect(page.changes.every((change) => change.type === "put" && change.version === 1)).toBe(true);
+
+        const rest = await changes(store, orders, { after: first.position, limit: 10 });
+
+        expect(rest.changes.map((change) => change.position)).toEqual([2, 3]);
+      });
+
+      it("rejects an expired or future position and drops the log with the collection", async () => {
+        const capped = await createStore({
+          now: () => clock.millis,
+          maxChangeLogEntries: 2,
+        });
+        const orders = await collection(capped, "orders", { status: "string" });
+        const tickets = await collection(capped, "tickets", { status: "string" });
+        const empty = await changes(capped, orders, { limit: 10 });
+
+        expect(empty).toEqual({ changes: [], nextPosition: 0 });
+
+        clock.millis = 1;
+        await put(capped, orders, "a", { status: "open" });
+        clock.millis = 2;
+        await put(capped, orders, "b", { status: "open" });
+        clock.millis = 3;
+        await put(capped, orders, "c", { status: "open" });
+        clock.millis = 4;
+        await put(capped, orders, "d", { status: "open" });
+        await put(capped, tickets, "t", { status: "open" });
+
+        await expect(changes(capped, orders, { after: 0, limit: 10 })).rejects.toMatchObject(
+          rejection("position_expired"),
+        );
+        await expect(changes(capped, orders, { after: 1, limit: 10 })).rejects.toMatchObject(
+          rejection("position_expired"),
+        );
+        await expect(changes(capped, orders, { after: 9, limit: 10 })).rejects.toMatchObject(
+          rejection("invalid_argument"),
+        );
+
+        const retained = await changes(capped, orders, { limit: 10 });
+
+        expect(retained.changes.map((change) => change.position)).toEqual([3, 4]);
+        expect(await changes(capped, orders, { after: 2, limit: 10 })).toEqual(retained);
+        expect((await changes(capped, orders, { after: 4, limit: 10 })).changes).toEqual([]);
+        expect((await changes(capped, tickets, { limit: 10 })).changes).toEqual([
+          { position: 1, type: "put", id: "t", version: 1, time: 4 },
+        ]);
+
+        const previousRevision = orders.revision;
+
+        expect(await capped.deleteCollection("orders")).toBe(true);
+
+        const recreated = await collection(capped, "orders", { status: "string" });
+
+        await expect(
+          capped.listChanges({ collection: "orders", collectionRevision: previousRevision, limit: 10 }),
+        ).rejects.toMatchObject(rejection("not_found"));
+        expect(await changes(capped, recreated, { limit: 10 })).toEqual({ changes: [], nextPosition: 0 });
+        expect((await changes(capped, tickets, { limit: 10 })).changes).toHaveLength(1);
+
+        await put(capped, recreated, "a", { status: "open" });
+
+        const fresh = await changes(capped, recreated, { limit: 10 });
+
+        expect(fresh.changes.map((change) => [change.position, change.id, change.version])).toEqual([[1, "a", 1]]);
+        await expect(changes(capped, recreated, { after: 5, limit: 10 })).rejects.toMatchObject(
+          rejection("invalid_argument"),
+        );
+        expect(await changes(capped, recreated, { limit: 10 })).toEqual(fresh);
+      });
+
+      it("returns only newer entries when polling the tail of a full log", async () => {
+        const capped = await createStore({
+          now: () => clock.millis,
+          maxChangeLogEntries: 3,
+        });
+        const orders = await collection(capped, "orders", { status: "string" });
+
+        await put(capped, orders, "a", { status: "open" });
+        await put(capped, orders, "b", { status: "open" });
+        await put(capped, orders, "c", { status: "open" });
+        await put(capped, orders, "d", { status: "open" });
+
+        const full = await changes(capped, orders, { limit: 10 });
+        const tail = full.nextPosition;
+
+        expect(full.changes.map((change) => change.position)).toEqual([2, 3, 4]);
+        expect(tail).toBe(4);
+
+        await put(capped, orders, "e", { status: "open" });
+
+        const polled = await changes(capped, orders, { after: tail, limit: 10 });
+
+        expect(polled.changes.map((change) => [change.position, change.id])).toEqual([[5, "e"]]);
+        expect(polled.nextPosition).toBe(5);
+        expect(await changes(capped, orders, { after: polled.nextPosition, limit: 10 })).toEqual({
+          changes: [],
+          nextPosition: 5,
+        });
+      });
+
+      it("rejects a limit PostgreSQL cannot express and still returns the log for the largest one it can", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+
+        await put(store, orders, "a", { status: "open" });
+
+        await expect(changes(store, orders, { limit: MAX_CHANGE_READ_LIMIT + 1 })).rejects.toMatchObject({
+          ...rejection("invalid_argument"),
+          message: `limit must be a whole number from 1 to ${MAX_CHANGE_READ_LIMIT}.`,
+        });
+        expect(await changes(store, orders, { limit: MAX_CHANGE_READ_LIMIT })).toMatchObject({
+          changes: [{ position: 1, type: "put", id: "a", version: 1 }],
+          nextPosition: 1,
+        });
+      });
+
+      it("does not trim the log when a write fails at the cap", async () => {
+        const capped = await createStore({
+          now: () => clock.millis,
+          maxChangeLogEntries: 2,
+        });
+        const orders = await collection(capped, "orders", { status: "string" });
+
+        await put(capped, orders, "a", { status: "open" });
+        await put(capped, orders, "b", { status: "open" });
+        await expect(put(capped, orders, "a", { status: "paid" }, { ifVersion: 9 })).rejects.toMatchObject(
+          rejection("precondition_failed"),
+        );
+
+        expect((await changes(capped, orders, { limit: 10 })).changes.map((change) => change.position)).toEqual([1, 2]);
+      });
+    });
   });
 }
 
@@ -1527,6 +1790,19 @@ function put(
     data,
     createOnly: false,
     collectionRevision: stored.revision,
+    ...extra,
+  });
+}
+
+function changes(
+  store: Store,
+  stored: CollectionState,
+  extra: Partial<ListChangesInput> = {},
+): Promise<ListChangesResult> {
+  return store.listChanges({
+    collection: stored.name,
+    collectionRevision: stored.revision,
+    limit: 50,
     ...extra,
   });
 }

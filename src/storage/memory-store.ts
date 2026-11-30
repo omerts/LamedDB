@@ -9,17 +9,23 @@ import type {
 } from "../types.js";
 import { assertNoEmbeddedNul, parseDeleteRecordOptions, parseMemoryStoreOptions } from "../validate.js";
 import {
+  assertChangeWindow,
+  prepareChangeRead,
   recordForDelete,
+  resumePosition,
   type AggregateRecordsInput,
   type AggregateRecordsResult,
   type CollectionState,
   type DeleteRecordOptions,
   type IdempotentPut,
+  type ListChangesInput,
+  type ListChangesResult,
   type ListRecordsInput,
   type ListRecordsResult,
   type PutRecordInput,
   type PutRecordResult,
   type Store,
+  type StoredChange,
 } from "./store.js";
 import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
 
@@ -43,6 +49,8 @@ export interface MemoryStoreOptions {
   idempotencyTtlMs?: number;
   /** How many keys one collection keeps. The oldest is dropped past this. */
   maxIdempotencyKeys?: number;
+  /** How many committed changes one collection keeps. The oldest positions are dropped past this. */
+  maxChangeLogEntries?: number;
 }
 
 interface StoredCollection {
@@ -52,12 +60,24 @@ interface StoredCollection {
   revision: number;
 }
 
+interface ChangeLog {
+  /** Last committed position. `0` means this collection has no entries yet. */
+  next: number;
+  /**
+   * Retained entries in a ring. Until the cap is reached, `head` is 0 and
+   * `slots` is chronological. After that, `slots[head]` is the oldest entry
+   * and a new write overwrites that slot instead of shifting the rest.
+   */
+  slots: StoredChange[];
+  head: number;
+}
+
 /**
  * Process-local store. Suitable for the first API slice and for tests.
  * Deleting a record keeps its version counter so the next put of that id continues at last + 1.
  * Idempotency keys are kept per collection and survive that delete.
  * They expire after a TTL, and each collection keeps at most a fixed number of them.
- * Deleting the collection drops its keys, records, and version counters.
+ * Deleting the collection drops its keys, records, version counters, and change log.
  */
 export class MemoryStore implements Store {
   private readonly collections = new Map<string, StoredCollection>();
@@ -71,6 +91,8 @@ export class MemoryStore implements Store {
   /** Highest storedAt in each collection. Keeps expiry a prefix without scanning. */
   private readonly idempotencyNewestAt = new Map<string, number>();
 
+  private readonly changeLogs = new Map<string, ChangeLog>();
+
   private nextRevision = 1;
 
   private readonly now: () => number;
@@ -79,12 +101,15 @@ export class MemoryStore implements Store {
 
   private readonly maxIdempotencyKeys: number;
 
+  private readonly maxChangeLogEntries: number;
+
   constructor(options: MemoryStoreOptions = {}) {
     const retention = parseMemoryStoreOptions(options);
 
     this.now = retention.now;
     this.idempotencyTtlMs = retention.idempotencyTtlMs;
     this.maxIdempotencyKeys = retention.maxIdempotencyKeys;
+    this.maxChangeLogEntries = retention.maxChangeLogEntries;
   }
 
   async createCollection(
@@ -131,6 +156,7 @@ export class MemoryStore implements Store {
     this.idempotencyNewestAt.delete(name);
     this.records.delete(name);
     this.versions.delete(name);
+    this.changeLogs.delete(name);
 
     return true;
   }
@@ -241,11 +267,17 @@ export class MemoryStore implements Store {
       data: structuredClone(input.data),
     };
 
+    // One clock reading, taken before the maps change. A bad clock leaves the record unwritten.
+    const committedAt = now ?? this.readNow();
+
     versions.set(input.id, version);
     records.set(input.id, stored);
 
     // The map changes only after the write. A 412 leaves live keys in place,
-    // and a failed attempt is not recorded.
+    // and a failed attempt is not recorded. The change is appended in this
+    // same call, so a throw above leaves the log untouched.
+    this.appendChange(input.collection, "put", input.id, version, committedAt);
+
     if (idempotency !== undefined && now !== undefined) {
       this.remember(input.collection, idempotency, existing === undefined, stored, now);
     }
@@ -312,6 +344,62 @@ export class MemoryStore implements Store {
   }
 
   /**
+   * Synchronous after the checks, so the window and the page are one snapshot.
+   * Nothing is awaited between them.
+   */
+  async listChanges(input: ListChangesInput): Promise<ListChangesResult> {
+    const read = prepareChangeRead(input);
+    const collection = this.collections.get(input.collection);
+
+    if (!collection || collection.revision !== input.collectionRevision) {
+      throw new LamedError("not_found", `Collection "${input.collection}" does not exist.`);
+    }
+
+    const log = this.changeLogs.get(input.collection);
+    const oldest = log === undefined || log.slots.length === 0 ? undefined : log.slots[log.head]?.position;
+    const tail = log?.next ?? 0;
+
+    assertChangeWindow(read.after, oldest, tail);
+
+    const changes: StoredChange[] = [];
+
+    if (log !== undefined) {
+      const count = log.slots.length;
+      // Positions are contiguous, so the first newer entry is a fixed offset from the oldest.
+      let start = 0;
+
+      if (read.after !== undefined && oldest !== undefined) {
+        const index = read.after - oldest + 1;
+
+        if (index > count) {
+          start = count;
+        } else if (index > 0) {
+          start = index;
+        }
+      }
+
+      for (let offset = start; offset < count; offset += 1) {
+        const change = log.slots[(log.head + offset) % count];
+
+        if (change === undefined) {
+          continue;
+        }
+
+        changes.push({ ...change });
+
+        if (changes.length === read.limit) {
+          break;
+        }
+      }
+    }
+
+    return {
+      changes,
+      nextPosition: resumePosition(read.after, changes, tail),
+    };
+  }
+
+  /**
    * Synchronous on purpose. An await between the revision check, the version
    * check, and the map delete would let a replacement collection or a newer
    * put be removed by a stale If-Match.
@@ -340,7 +428,51 @@ export class MemoryStore implements Store {
 
     // Leave the version counter in place. The next put continues at last + 1,
     // so an ETag from before this delete cannot match the recreated record.
-    return records.delete(id);
+    const committedAt = this.readNow();
+
+    records.delete(id);
+    this.appendChange(collectionName, "delete", id, target.version, committedAt);
+
+    return true;
+  }
+
+  private appendChange(
+    collection: string,
+    type: StoredChange["type"],
+    id: string,
+    version: number,
+    time: number,
+  ): void {
+    let log = this.changeLogs.get(collection);
+
+    if (log === undefined) {
+      log = { next: 0, slots: [], head: 0 };
+      this.changeLogs.set(collection, log);
+    }
+
+    const position = log.next + 1;
+
+    if (!Number.isSafeInteger(position)) {
+      throw new LamedError("internal", "Change log position is out of range.");
+    }
+
+    const entry: StoredChange = { position, type, id, version, time };
+
+    log.next = position;
+
+    if (log.slots.length < this.maxChangeLogEntries) {
+      log.slots.push(entry);
+
+      return;
+    }
+
+    // One slot is replaced. The other retained entries stay where they are.
+    log.slots[log.head] = entry;
+    log.head += 1;
+
+    if (log.head === log.slots.length) {
+      log.head = 0;
+    }
   }
 
   private bucket<T>(map: Map<string, Map<string, T>>, collection: string): Map<string, T> {

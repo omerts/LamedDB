@@ -17,6 +17,7 @@ export const ENGINE_OPERATIONS = Object.freeze([
   "deleteRecord",
   "listRecords",
   "aggregateRecords",
+  "listChanges",
 ] as const);
 
 export type EngineOperation = (typeof ENGINE_OPERATIONS)[number];

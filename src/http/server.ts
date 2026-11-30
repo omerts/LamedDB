@@ -12,6 +12,7 @@ const HEALTH_PATH = "/health";
 const RECORD_PATH = /^\/v1\/collections\/([^/]+)\/records\/([^/]+)$/;
 const LIST_PATH = /^\/v1\/collections\/([^/]+)\/records$/;
 const QUERY_PATH = /^\/v1\/collections\/([^/]+)\/query$/;
+const CHANGES_PATH = /^\/v1\/collections\/([^/]+)\/changes$/;
 const FILTER_KEY = /^filter\[([^[\]]+)\](?:\[([^[\]]+)\])?$/;
 const COLLECTION_PATH = /^\/v1\/collections\/([^/]+)$/;
 
@@ -233,6 +234,12 @@ async function route(
     return queryCollection(req, url, service, queryMatch[1]);
   }
 
+  const changesMatch = CHANGES_PATH.exec(path);
+
+  if (changesMatch) {
+    return listChanges(req, url, service, changesMatch[1]);
+  }
+
   const recordMatch = RECORD_PATH.exec(path);
 
   if (!recordMatch) {
@@ -319,8 +326,8 @@ async function route(
 }
 
 /**
- * `GET /v1/collections/{name}/records`: the one route that accepts query parameters.
- * Allowed: `limit`, `cursor`, `sort`, and `filter[field]` / `filter[field][op]`.
+ * `GET /v1/collections/{name}/records` accepts `limit`, `cursor`, `sort`, and
+ * `filter[field]` / `filter[field][op]`. The changes route accepts `after` and `limit`.
  * This only reads the syntax. The service checks fields, types, and the cursor.
  */
 async function listRecords(
@@ -379,6 +386,58 @@ async function queryCollection(
   const result = await service.aggregateRecords(name, await readJsonBody(req));
 
   return { status: 200, body: result };
+}
+
+/**
+ * `GET /v1/collections/{name}/changes`.
+ * Allowed query parameters: `after` and `limit`. Anything else is rejected.
+ */
+async function listChanges(
+  req: IncomingMessage,
+  url: URL,
+  service: CollectionService,
+  segment: string | undefined,
+): Promise<HttpResult> {
+  if (req.method !== "GET") {
+    return methodNotAllowed(["GET"]);
+  }
+
+  if (segment === undefined) {
+    throw new LamedError("not_found", `No route for GET ${url.pathname}.`);
+  }
+
+  const name = decodePathSegment(segment);
+
+  rejectIfMatch(req);
+  rejectIdempotencyKey(req);
+  rejectIfNoneMatch(req, "If-None-Match is not supported on this request.");
+  await rejectUnexpectedBody(req, "GET");
+
+  const page = await service.listChanges(name, readChangeQuery(url));
+
+  return { status: 200, body: page };
+}
+
+function readChangeQuery(url: URL): { after?: string; limit?: string } {
+  const options: { after?: string; limit?: string } = {};
+
+  for (const [key, value] of url.searchParams) {
+    if (key !== "after" && key !== "limit") {
+      throw new LamedError("invalid_argument", `Unknown query parameter "${previewKey(key)}".`, {
+        parameter: "query",
+      });
+    }
+
+    if (options[key] !== undefined) {
+      throw new LamedError("invalid_argument", `Query parameter "${key}" can only be given once.`, {
+        parameter: key,
+      });
+    }
+
+    options[key] = value;
+  }
+
+  return options;
 }
 
 function readListQuery(url: URL): { limit?: string; cursor?: string; sort?: string; filter: Record<string, Record<string, string>> } {

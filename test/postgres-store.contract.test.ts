@@ -429,7 +429,7 @@ if (testDatabaseUrl === undefined) {
           collectionRevision: created.revision,
           idempotency: key,
         });
-        expect(await first.listChanges("orders")).toEqual([
+        expect(await committedChanges(first, "orders")).toEqual([
           { position: 1, type: "put", id: "a", version: 1, time: expect.any(Number) },
         ]);
         await first.close();
@@ -464,7 +464,7 @@ if (testDatabaseUrl === undefined) {
 
         expect(replayed).toEqual(written);
         expect(await second.getRecord("orders", "a")).toEqual(written.record);
-        expect(await second.listChanges("orders")).toEqual([
+        expect(await committedChanges(second, "orders")).toEqual([
           { position: 1, type: "put", id: "a", version: 1, time: expect.any(Number) },
         ]);
 
@@ -479,7 +479,7 @@ if (testDatabaseUrl === undefined) {
           }),
         ).rejects.toMatchObject({ code: "idempotency_conflict" });
         expect(await second.getRecord("orders", "a")).toEqual(written.record);
-        expect((await second.listChanges("orders")).map((change) => change.position)).toEqual([1]);
+        expect((await committedChanges(second, "orders")).map((change) => change.position)).toEqual([1]);
       } finally {
         await secondPool.end();
       }
@@ -516,13 +516,13 @@ if (testDatabaseUrl === undefined) {
         });
         clock.millis = 70;
         expect(await store.deleteRecord("orders", "a")).toBe(true);
-        expect(await store.listChanges("orders")).toEqual([
+        expect(await committedChanges(store, "orders")).toEqual([
           { position: 1, type: "put", id: "a", version: 1, time: 50 },
           { position: 2, type: "put", id: "a", version: 2, time: 60 },
           { position: 3, type: "delete", id: "a", version: 2, time: 70 },
         ] satisfies StoredChange[]);
 
-        const beforeReplay = await store.listChanges("orders");
+        const beforeReplay = await committedChanges(store, "orders");
 
         await store.putRecord({
           collection: "orders",
@@ -543,7 +543,7 @@ if (testDatabaseUrl === undefined) {
             idempotency: { key: "bad", fingerprint: "bad" },
           }),
         ).rejects.toMatchObject({ code: "invalid_argument" });
-        expect(await store.listChanges("orders")).toEqual(beforeReplay);
+        expect(await committedChanges(store, "orders")).toEqual(beforeReplay);
         expect(await store.deleteCollection("orders")).toBe(true);
 
         await store.createCollection("orders", { status: "string" });
@@ -554,7 +554,7 @@ if (testDatabaseUrl === undefined) {
           throw new Error("expected the collection to be stored again");
         }
 
-        expect(await store.listChanges("orders")).toEqual([]);
+        expect(await committedChanges(store, "orders")).toEqual([]);
 
         const failing = await openFailingStore();
 
@@ -578,7 +578,7 @@ if (testDatabaseUrl === undefined) {
             }),
           ).rejects.toThrow("forced failure");
           expect(await failing.store.getRecord("orders", "a")).toBeNull();
-          expect(await failing.store.listChanges("orders")).toEqual([]);
+          expect(await committedChanges(failing.store, "orders")).toEqual([]);
 
           failing.store.armed = false;
           const written = await failing.store.putRecord({
@@ -592,7 +592,7 @@ if (testDatabaseUrl === undefined) {
 
           expect(written.record).toEqual({ id: "a", version: 1, data: { status: "open" } });
           expect(await failing.store.getRecord("orders", "a")).toEqual(written.record);
-          expect(await failing.store.listChanges("orders")).toEqual([
+          expect(await committedChanges(failing.store, "orders")).toEqual([
             { position: 1, type: "put", id: "a", version: 1, time: expect.any(Number) },
           ]);
         } finally {
@@ -711,6 +711,22 @@ function runCli(env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: 
   return collect(child);
 }
 
+async function committedChanges(store: PostgresStore, name: string): Promise<StoredChange[]> {
+  const collection = await store.getCollection(name);
+
+  if (collection === null) {
+    throw new Error(`expected collection "${name}"`);
+  }
+
+  const page = await store.listChanges({
+    collection: name,
+    collectionRevision: collection.revision,
+    limit: 100,
+  });
+
+  return page.changes;
+}
+
 function contractStoreOptions(
   connectionString: string,
   schema: string,
@@ -729,6 +745,10 @@ function contractStoreOptions(
 
   if (options !== undefined && options.maxIdempotencyKeys !== undefined) {
     parsed.maxIdempotencyKeys = options.maxIdempotencyKeys;
+  }
+
+  if (options !== undefined && options.maxChangeLogEntries !== undefined) {
+    parsed.maxChangeLogEntries = options.maxChangeLogEntries;
   }
 
   return parsed;

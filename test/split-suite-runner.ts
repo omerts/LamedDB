@@ -14,6 +14,7 @@ export const HTTP_SUITE = [
   "test/collections.test.ts",
   "test/list.test.ts",
   "test/aggregate.test.ts",
+  "test/changes.test.ts",
   "test/auth.test.ts",
   "test/idempotency.test.ts",
   "test/mcp.test.ts",

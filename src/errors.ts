@@ -5,6 +5,7 @@ export const ERROR_CODES = {
   alreadyExists: "already_exists",
   idempotencyConflict: "idempotency_conflict",
   preconditionFailed: "precondition_failed",
+  positionExpired: "position_expired",
   methodNotAllowed: "method_not_allowed",
   internal: "internal",
 } as const;
@@ -18,6 +19,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   already_exists: 409,
   idempotency_conflict: 409,
   precondition_failed: 412,
+  position_expired: 410,
   method_not_allowed: 405,
   internal: 500,
 };

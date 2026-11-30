@@ -5,6 +5,9 @@ import type {
   AggregateOptions,
   AggregateResult,
   AliasMap,
+  ChangeEntry,
+  ChangeOptions,
+  ChangeResult,
   CollectionInfo,
   CollectionSpec,
   DeleteOptions,
@@ -104,6 +107,11 @@ export class CollectionClient {
   /** One group of totals over the records that match `where`. */
   aggregate(options: AggregateOptions): Promise<AggregateResult> {
     return aggregateRecords(this.transport, this.name, options);
+  }
+
+  /** One page of committed puts and deletes. Pass `nextPosition` back as `after`. */
+  changes(options?: ChangeOptions): Promise<ChangeResult> {
+    return listChanges(this.transport, this.name, options);
   }
 }
 
@@ -531,4 +539,88 @@ function parseResponseJson(text: string): unknown {
 
 function recordPath(collection: string, id: string): string {
   return `/v1/collections/${encodeURIComponent(collection)}/records/${encodeURIComponent(id)}`;
+}
+
+async function listChanges(transport: Transport, collection: string, options?: ChangeOptions): Promise<ChangeResult> {
+  const query = encodeChangeQuery(options);
+  const path = `/v1/collections/${encodeURIComponent(parseCollectionName(collection))}/changes`;
+  const parsed = await requestJson(transport, "GET", query.length === 0 ? path : `${path}?${query}`);
+
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.changes) || typeof parsed.nextPosition !== "string" || parsed.nextPosition.length === 0) {
+    throw new LamedError("internal", "Server returned an unexpected change log payload.");
+  }
+
+  return {
+    changes: parsed.changes.map((change) => parseChangeEntry(change)),
+    nextPosition: parsed.nextPosition,
+  };
+}
+
+const CHANGE_OPTIONS = new Set(["after", "limit"]);
+
+/** Check change options at runtime and build the query string. The server checks the position. */
+function encodeChangeQuery(options: unknown): string {
+  if (options === undefined) {
+    return "";
+  }
+
+  if (!isPlainObject(options)) {
+    throw new LamedError("invalid_argument", "Change options must be an object.");
+  }
+
+  for (const key of Reflect.ownKeys(options)) {
+    if (typeof key !== "string" || !CHANGE_OPTIONS.has(key)) {
+      throw new LamedError(
+        "invalid_argument",
+        `Unknown change option "${typeof key === "string" ? preview(key) : "symbol"}".`,
+      );
+    }
+  }
+
+  const pairs: [string, string][] = [];
+  const { after, limit } = options;
+
+  if (limit !== undefined) {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > LIMITS.maxChangeLimit) {
+      throw new LamedError("invalid_argument", `limit must be a whole number from 1 to ${LIMITS.maxChangeLimit}.`);
+    }
+
+    pairs.push(["limit", String(limit)]);
+  }
+
+  if (after !== undefined) {
+    if (typeof after !== "string" || after.length === 0) {
+      throw new LamedError("invalid_argument", "after must be a non-empty string.");
+    }
+
+    pairs.push(["after", after]);
+  }
+
+  return pairs.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
+}
+
+function parseChangeEntry(value: unknown): ChangeEntry {
+  if (!isPlainObject(value) || (value.type !== "put" && value.type !== "delete")) {
+    throw new LamedError("internal", "Server returned an unexpected change log payload.");
+  }
+
+  if (typeof value.position !== "string" || value.position.length === 0 || typeof value.id !== "string") {
+    throw new LamedError("internal", "Server returned an unexpected change log payload.");
+  }
+
+  if (typeof value.version !== "number" || !Number.isSafeInteger(value.version) || value.version < 0) {
+    throw new LamedError("internal", "Server returned an unexpected change log payload.");
+  }
+
+  if (typeof value.time !== "number" || !Number.isSafeInteger(value.time) || value.time < 0) {
+    throw new LamedError("internal", "Server returned an unexpected change log payload.");
+  }
+
+  return {
+    position: value.position,
+    type: value.type,
+    id: value.id,
+    version: value.version,
+    time: value.time,
+  };
 }
