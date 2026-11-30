@@ -91,6 +91,11 @@ export function untrackProcessGroup(pid: number): void {
   processGroups.delete(pid);
 }
 
+/** Groups still registered. Interrupt exit SIGKILLs these. */
+export function trackedProcessGroups(): number[] {
+  return [...processGroups];
+}
+
 /**
  * Delete throwaway collections, then stop spawned servers.
  * In-flight creates are deleted only after the create request settles.
@@ -124,8 +129,15 @@ export async function cleanupBenchmarkProcess(options?: { timeoutMs?: number }):
   serverStops.clear();
 
   for (const stop of stops) {
-    await waitAtMost(stop(), 1_000);
+    // Graceful stop can outlive this function. Do not wait out its SIGTERM
+    // timer, and do not treat that as the process being gone.
+    void stop().then(
+      () => undefined,
+      () => undefined,
+    );
   }
+
+  killTrackedProcessGroups("SIGKILL");
 }
 
 function remaining(deadline: number): number {
@@ -207,6 +219,7 @@ export function installBenchmarkSignalHandlers(): void {
     }
 
     void cleanupBenchmarkProcess().finally(() => {
+      killTrackedProcessGroups("SIGKILL");
       process.exit(plan.exitCode);
     });
   };

@@ -54,9 +54,12 @@ import {
   shouldStartCollection,
   trackCollectionDelete,
   trackInFlightCreate,
+  trackProcessGroup,
   trackServerStop,
+  trackedProcessGroups,
 } from "../scripts/bench/signals.js";
 import { compareOps, countsTowardThroughput, httpSample, measurementWindowMs, percentile, summarize, type Sample } from "../scripts/bench/stats.js";
+import { finishServerStop } from "../scripts/bench/server.js";
 import { workerFailures } from "../scripts/bench/workloads.js";
 
 const LOCAL_URL = "postgres://lamed:lamed@127.0.0.1:5432/lamed";
@@ -798,6 +801,37 @@ describe("benchmark review fixes", () => {
 
     expect(Date.now() - started).toBeLessThan(500);
     expect(stopped).toEqual(["server"]);
+  });
+
+  it("keeps a slow server's process group tracked so exit can still SIGKILL it", async () => {
+    resetBenchmarkSignalsForTests();
+    const groupPid = 4_200_000_077;
+    let releaseStop: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+    let exited = false;
+    let pending: Promise<void> = Promise.resolve();
+    trackProcessGroup(groupPid);
+    trackServerStop(() => {
+      pending = finishServerStop(
+        groupPid,
+        () => gate,
+        () => exited,
+      );
+
+      return pending;
+    });
+
+    await cleanupBenchmarkProcess({ timeoutMs: 20 });
+
+    expect(trackedProcessGroups()).toContain(groupPid);
+
+    exited = true;
+    releaseStop();
+    await pending;
+
+    expect(trackedProcessGroups()).not.toContain(groupPid);
   });
 
   it("deletes tracked collections and stops spawned servers on interrupt cleanup", async () => {

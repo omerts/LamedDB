@@ -70,10 +70,12 @@ export async function startBenchServer(options: {
   }
 
   const groupPid = child.pid;
-  const stop = async (): Promise<void> => {
-    untrackProcessGroup(groupPid);
-    await stopChild(child);
-  };
+  const stop = (): Promise<void> =>
+    finishServerStop(
+      groupPid,
+      () => stopChild(child),
+      () => child.exitCode !== null || child.signalCode !== null,
+    );
   const untrackStop = trackServerStop(stop);
 
   return {
@@ -123,11 +125,9 @@ async function waitForListen(
       child.off("error", onError);
 
       if (error !== undefined || url === undefined) {
-        if (child.pid !== undefined) {
-          untrackProcessGroup(child.pid);
-        }
-
-        signalGroup(child.pid, "SIGTERM");
+        // Last resort. Leave the group tracked if the process is still alive
+        // so a later exit can signal it again.
+        signalGroup(child.pid, "SIGKILL");
         reject(error ?? new Error("benchmark: server did not start listening"));
 
         return;
@@ -141,6 +141,25 @@ async function waitForListen(
     child.on("error", onError);
     onData();
   });
+}
+
+/**
+ * Drop the process group only after the child has exited.
+ * A stop that is still waiting must leave the group tracked so interrupt
+ * cleanup and process exit can SIGKILL it.
+ */
+export async function finishServerStop(
+  groupPid: number,
+  stopChildWork: () => Promise<void>,
+  childHasExited: () => boolean,
+): Promise<void> {
+  try {
+    await stopChildWork();
+  } finally {
+    if (childHasExited()) {
+      untrackProcessGroup(groupPid);
+    }
+  }
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
