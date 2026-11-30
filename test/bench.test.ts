@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   BenchConfigError,
@@ -13,22 +13,25 @@ import {
 } from "../scripts/bench/config.js";
 import {
   checkAggregate,
+  changeLogWriterShouldWait,
   checkChangeWalk,
   checkDeleteVisible,
   checkIdempotentReplay,
+  checkNoExtraChangeForRecord,
   checkListDuplicates,
   checkListWalk,
   checkPositionContinuity,
   checkPutVisible,
   checkResumeCursor,
   checkStaleIfMatch,
+  listWalkRequiredFailure,
   decodeChangeCounter,
   encodeChangeCounter,
   requireChecks,
   type ChangeEntryView,
 } from "../scripts/bench/correctness.js";
-import { failureCode } from "../scripts/bench/http.js";
-import { main, type BenchIo } from "../scripts/bench/main.js";
+import { BenchRequestError, failureCode, readBody } from "../scripts/bench/http.js";
+import { main, withCollection, type BenchIo } from "../scripts/bench/main.js";
 import { cpuMsFromTicks, parseChildPids, parseProcStat, parseVmRss } from "../scripts/bench/proc.js";
 import {
   buildReport,
@@ -43,7 +46,16 @@ import {
   type WorkloadReport,
 } from "../scripts/bench/report.js";
 import { buildSeed, expectedPaidAggregate, paidIds } from "../scripts/bench/seed.js";
-import { compareOps, percentile, summarize, type Sample } from "../scripts/bench/stats.js";
+import {
+  benchmarkExitCode,
+  cleanupBenchmarkProcess,
+  handleBenchmarkSignal,
+  resetBenchmarkSignalsForTests,
+  trackCollectionDelete,
+  trackServerStop,
+} from "../scripts/bench/signals.js";
+import { compareOps, countsTowardThroughput, httpSample, measurementWindowMs, percentile, summarize, type Sample } from "../scripts/bench/stats.js";
+import { workerFailures } from "../scripts/bench/workloads.js";
 
 const LOCAL_URL = "postgres://lamed:lamed@127.0.0.1:5432/lamed";
 const SECRET_URL = "http://secret-host.example:9999";
@@ -571,6 +583,163 @@ describe("benchmark command", () => {
     expect(leaked.err.join("\n")).not.toContain(SECRET_KEY);
     expect(leaked.file).not.toContain("secret-host");
     expect(leaked.file).not.toContain(SECRET_KEY);
+  });
+});
+
+describe("benchmark review fixes", () => {
+  afterEach(() => {
+    resetBenchmarkSignalsForTests();
+  });
+
+  it("deletes a collection when create throws, and treats 404 as not created", async () => {
+    const calls: string[] = [];
+    const outcome = await withCollection(
+      {
+        async request(method: string, path: string) {
+          calls.push(`${method} ${path}`);
+
+          if (method === "POST") {
+            throw new BenchRequestError("timeout");
+          }
+
+          return { status: 404 };
+        },
+      },
+      "benchcol",
+      async () => ({ samples: [], elapsedMs: 0, failures: [] }),
+    );
+
+    expect(calls).toEqual(["POST /v1/collections", "DELETE /v1/collections/benchcol"]);
+    expect(outcome.failures.some((failure) => failure.check === "cleanup")).toBe(false);
+    expect(outcome.failures.map((failure) => failure.message).join(" ")).not.toContain("http");
+  });
+
+  it("fails cleanup on any delete status other than 204 or 404, without echoing a target", async () => {
+    const outcome = await withCollection(
+      {
+        async request(method: string) {
+          if (method === "DELETE") {
+            return { status: 500 };
+          }
+
+          return { status: 201 };
+        },
+      },
+      "benchcol",
+      async () => ({ samples: [{ ok: true, latencyMs: 1, status: 200 }], elapsedMs: 1, failures: [] }),
+    );
+
+    expect(outcome.failures).toEqual([{ check: "cleanup", message: "delete collection returned HTTP 500" }]);
+    expect(outcome.failures[0]?.message).not.toContain(SECRET_URL);
+  });
+
+  it("names a failed final list walk and stays quiet for an in-progress one", () => {
+    expect(listWalkRequiredFailure(false)).toEqual([]);
+    expect(listWalkRequiredFailure(true)).toEqual([
+      { check: "list-walk-skip", message: "paged list walk did not finish" },
+    ]);
+  });
+
+  it("turns a body-read timeout into BenchRequestError and does not keep the target", async () => {
+    const error = new Error(`reset ${SECRET_URL}`);
+    error.name = "TimeoutError";
+
+    await expect(readBody(async () => {
+      throw error;
+    })).rejects.toMatchObject({ name: "BenchRequestError", code: "timeout" });
+
+    try {
+      await readBody(async () => {
+        throw error;
+      });
+    } catch (caught) {
+      expect(caught).toBeInstanceOf(BenchRequestError);
+      expect(String(caught)).not.toContain("secret-host");
+    }
+  });
+
+  it("records a rejected mixed worker without rejecting the settlement", () => {
+    const failures = workerFailures([
+      { status: "fulfilled", value: undefined },
+      { status: "rejected", reason: new Error(`down ${SECRET_URL}`) },
+    ]);
+
+    expect(failures).toEqual([{ check: "workload", message: "request failed" }]);
+    expect(failures[0]?.message).not.toContain("secret-host");
+  });
+
+  it("does not count ops after the mixed window, and the window ignores probe overshoot", () => {
+    const started = 1_000;
+    const stopAt = 2_000;
+    const probeEnd = 3_500;
+
+    expect(measurementWindowMs(started, stopAt)).toBe(1_000);
+    expect(measurementWindowMs(started, stopAt)).not.toBe(probeEnd - started);
+    expect(countsTowardThroughput(1_500, started, stopAt)).toBe(true);
+    expect(countsTowardThroughput(stopAt, started, stopAt)).toBe(false);
+    expect(countsTowardThroughput(probeEnd, started, stopAt)).toBe(false);
+    expect(countsTowardThroughput(1_500, 0, stopAt)).toBe(false);
+  });
+
+  it("holds a one-entry change log until the reader catches up, then allows the fill to continue", () => {
+    const cap = 1;
+    let committed = 0;
+    let observed = 0;
+
+    const write = (): boolean => {
+      if (changeLogWriterShouldWait(committed, observed, cap)) {
+        return false;
+      }
+
+      committed += 1;
+
+      return true;
+    };
+
+    expect(write()).toBe(true);
+    expect(write()).toBe(false);
+    observed = committed;
+    expect(write()).toBe(true);
+    expect(committed).toBeGreaterThan(cap);
+  });
+
+  it("ignores other record ids and fails when a replay or stale write appends its own entry", () => {
+    const message = "idempotent replay appended a change-log entry";
+
+    expect(checkNoExtraChangeForRecord([{ id: "hot0" }, { id: "hot1" }], "idem1", "idempotency-replay", message)).toEqual([]);
+    expect(checkNoExtraChangeForRecord([{ id: "hot0" }, { id: "idem1" }], "idem1", "idempotency-replay", message)).toEqual([
+      { check: "idempotency-replay", message },
+    ]);
+    expect(
+      checkNoExtraChangeForRecord([{ id: "stale3" }], "stale3", "stale-if-match", "stale If-Match appended a change-log entry"),
+    ).toEqual([{ check: "stale-if-match", message: "stale If-Match appended a change-log entry" }]);
+  });
+
+  it("does not treat a 200 with an unreadable page as a successful op", () => {
+    expect(httpSample(200, false)).toEqual({ ok: false, code: "malformed_response" });
+    expect(httpSample(200, true)).toEqual({ ok: true });
+    expect(httpSample(500, true, "internal")).toEqual({ ok: false, code: "internal" });
+    expect(JSON.stringify(httpSample(200, false))).not.toContain(SECRET_URL);
+    expect(httpSample(200, false).code).toBe("malformed_response");
+  });
+
+  it("deletes tracked collections and stops spawned servers on interrupt cleanup", async () => {
+    const deleted: string[] = [];
+    const stopped: string[] = [];
+    trackCollectionDelete(async () => {
+      deleted.push("benchcol");
+    });
+    trackServerStop(async () => {
+      stopped.push("server");
+    });
+
+    await cleanupBenchmarkProcess();
+
+    expect(deleted).toEqual(["benchcol"]);
+    expect(stopped).toEqual(["server"]);
+    expect(handleBenchmarkSignal("SIGINT")).toEqual({ exitCode: 130, force: false });
+    expect(benchmarkExitCode()).toBe(130);
+    expect(handleBenchmarkSignal("SIGTERM")).toEqual({ exitCode: 143, force: true });
   });
 });
 

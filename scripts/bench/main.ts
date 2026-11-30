@@ -11,7 +11,7 @@ import {
   type BenchConfig,
   type LayoutSpec,
 } from "./config.js";
-import { BenchClient, BenchRequestError } from "./http.js";
+import { BenchClient, BenchRequestError, type RequestOptions } from "./http.js";
 import { clockTicksPerSecond, readProcSample, resourcesBetween, type ProcessResources } from "./proc.js";
 import {
   buildReport,
@@ -25,6 +25,7 @@ import {
   type WorkloadReport,
 } from "./report.js";
 import { RECORD_FIELDS } from "./seed.js";
+import { benchmarkExitCode, trackCollectionDelete } from "./signals.js";
 import { startBenchServer } from "./server.js";
 import { summarize } from "./stats.js";
 import { runWorkload, type WorkloadOutcome } from "./workloads.js";
@@ -107,6 +108,12 @@ export async function main(env: Env, args: readonly string[], io: BenchIo, runne
 
   io.stdout(summary);
   io.stdout(`report: ${config.settings.reportPath}`);
+
+  const signaled = benchmarkExitCode();
+
+  if (signaled !== null) {
+    return signaled;
+  }
 
   return report.correctnessOk ? 0 : 1;
 }
@@ -198,15 +205,32 @@ async function runAgainst(
   return layoutFromWorkloads(layout, workloads, resourcesBetween(layoutBefore, layoutAfter, ticks));
 }
 
-async function withCollection(
-  client: BenchClient,
+export interface CollectionClient {
+  request(method: string, path: string, options?: RequestOptions): Promise<{ status: number }>;
+}
+
+export async function withCollection(
+  client: CollectionClient,
   name: string,
   fn: () => Promise<WorkloadOutcome>,
 ): Promise<WorkloadOutcome> {
-  let created = false;
-  let outcome: WorkloadOutcome;
+  const collectionPath = `/v1/collections/${name}`;
+  let attempted = false;
+  let outcome: WorkloadOutcome = {
+    samples: [],
+    elapsedMs: 0,
+    failures: [{ check: "collection-create", message: "request failed" }],
+  };
+  const untrack = trackCollectionDelete(async () => {
+    try {
+      await client.request("DELETE", collectionPath);
+    } catch {
+      // Interrupt cleanup is best effort. Do not log the error.
+    }
+  });
 
   try {
+    attempted = true;
     const response = await client.request("POST", "/v1/collections", {
       body: { name, fields: RECORD_FIELDS },
     });
@@ -218,8 +242,6 @@ async function withCollection(
         failures: [{ check: "collection-create", message: `create collection returned HTTP ${response.status}` }],
       };
     } else {
-      created = true;
-
       try {
         outcome = await fn();
       } catch (error) {
@@ -236,21 +258,23 @@ async function withCollection(
       elapsedMs: 0,
       failures: [{ check: "collection-create", message: workloadFailure(error) }],
     };
-  }
+  } finally {
+    if (attempted) {
+      try {
+        const removed = await client.request("DELETE", collectionPath);
 
-  if (created) {
-    try {
-      const removed = await client.request("DELETE", `/v1/collections/${name}`);
-
-      if (removed.status !== 204) {
-        outcome.failures.push({
-          check: "cleanup",
-          message: `delete collection returned HTTP ${removed.status}`,
-        });
+        if (removed.status !== 204 && removed.status !== 404) {
+          outcome.failures.push({
+            check: "cleanup",
+            message: `delete collection returned HTTP ${removed.status}`,
+          });
+        }
+      } catch {
+        outcome.failures.push({ check: "cleanup", message: "request failed" });
       }
-    } catch (error) {
-      outcome.failures.push({ check: "cleanup", message: workloadFailure(error) });
     }
+
+    untrack();
   }
 
   return outcome;

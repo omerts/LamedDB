@@ -403,3 +403,35 @@ function dedupeFailures(failures: CorrectnessFailure[]): CorrectnessFailure[] {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
+/**
+ * A required list walk (the final validation walk, or the mixed stable walk)
+ * must name a failure when a page does not come back readable.
+ * A timed walk that is still in progress does not.
+ */
+export function listWalkRequiredFailure(required: boolean): CorrectnessFailure[] {
+  if (!required) {
+    return [];
+  }
+
+  return [{ check: "list-walk-skip", message: "paged list walk did not finish" }];
+}
+
+/** Another commit would drop a position still needed by the reader's live cursor. */
+export function changeLogWriterShouldWait(committed: number, observed: number, cap: number): boolean {
+  return committed - observed >= cap;
+}
+
+/** Entries for other record ids are ignored. One entry for `id` is an extra write. */
+export function checkNoExtraChangeForRecord(
+  entries: readonly { id: string }[],
+  id: string,
+  check: string,
+  message: string,
+): CorrectnessFailure[] {
+  if (entries.some((entry) => entry.id === id)) {
+    return [{ check, message }];
+  }
+
+  return [];
+}

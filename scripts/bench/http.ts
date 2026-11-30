@@ -54,7 +54,7 @@ export class BenchClient {
       throw new BenchRequestError(failureCode(error));
     }
 
-    const text = await response.text();
+    const text = await readBody(() => response.text());
     let json: unknown = null;
 
     if (text !== "") {
@@ -72,6 +72,15 @@ export class BenchClient {
       json,
       ...(errorCode !== undefined ? { errorCode } : {}),
     };
+  }
+}
+
+/** Body reads use the same error type as a failed fetch, including timeouts and resets. */
+export async function readBody(read: () => Promise<string>): Promise<string> {
+  try {
+    return await read();
+  } catch (error) {
+    throw new BenchRequestError(failureCode(error));
   }
 }
 

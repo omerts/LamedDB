@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { redactSecrets } from "./config.js";
 import { serverProcessPid } from "./proc.js";
+import { installBenchmarkSignalHandlers, trackProcessGroup, trackServerStop, untrackProcessGroup } from "./signals.js";
 
 const LISTEN = /LamedDB listening on (http:\/\/\S+)/;
 
@@ -35,12 +36,17 @@ export async function startBenchServer(options: {
     throw new Error("benchmark: tsx is not installed. Run npm install.");
   }
 
+  installBenchmarkSignalHandlers();
   const child = spawn(process.execPath, [tsx, "src/cli.ts"], {
     cwd: root,
     env: options.env,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
+
+  if (child.pid !== undefined) {
+    trackProcessGroup(child.pid);
+  }
   let stdout = "";
   let stderr = "";
 
@@ -60,15 +66,23 @@ export async function startBenchServer(options: {
   const url = await waitForListen(child, options.timeoutMs, () => redactSecrets(stderr, options.secrets).slice(0, 500), () => stdout);
 
   if (child.pid === undefined) {
-    signalGroup(child.pid, "SIGKILL");
-
     throw new Error("benchmark: server process did not start");
   }
 
+  const groupPid = child.pid;
+  const stop = async (): Promise<void> => {
+    untrackProcessGroup(groupPid);
+    await stopChild(child);
+  };
+  const untrackStop = trackServerStop(stop);
+
   return {
     url,
-    pid: serverProcessPid(child.pid),
-    stop: () => stopChild(child),
+    pid: serverProcessPid(groupPid),
+    stop: async () => {
+      untrackStop();
+      await stop();
+    },
   };
 }
 
@@ -109,8 +123,12 @@ async function waitForListen(
       child.off("error", onError);
 
       if (error !== undefined || url === undefined) {
-      signalGroup(child.pid, "SIGTERM");
-      reject(error ?? new Error("benchmark: server did not start listening"));
+        if (child.pid !== undefined) {
+          untrackProcessGroup(child.pid);
+        }
+
+        signalGroup(child.pid, "SIGTERM");
+        reject(error ?? new Error("benchmark: server did not start listening"));
 
         return;
       }

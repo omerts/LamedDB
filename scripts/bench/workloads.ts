@@ -6,16 +6,20 @@ import {
   checkIdempotentReplay,
   checkListDuplicates,
   checkListWalk,
+  checkNoExtraChangeForRecord,
   checkPositionContinuity,
   checkPutVisible,
   checkResumeCursor,
   checkStaleIfMatch,
+  changeLogWriterShouldWait,
+  listWalkRequiredFailure,
   requireChecks,
 } from "./correctness.js";
 import { BenchClient, BenchRequestError, type HttpResult } from "./http.js";
 import { mulberry32, randomInt } from "./rng.js";
 import { buildSeed, document, expectedPaidAggregate, paidIds, type BenchDocument } from "./seed.js";
-import type { Sample } from "./stats.js";
+import { benchmarkAborted } from "./signals.js";
+import { countsTowardThroughput, httpSample, measurementWindowMs, type Sample } from "./stats.js";
 
 export interface WorkloadContext {
   client: BenchClient;
@@ -260,7 +264,6 @@ async function runChangeLog(ctx: WorkloadContext): Promise<WorkloadOutcome> {
   let observed = 0;
   let nextWrite = 0;
   let expired = false;
-  const aheadLimit = Math.max(1, Math.floor(ctx.changeLogMax / 2));
 
   const opened = await ctx.client.request("GET", changesPath(ctx.collection, undefined, 100));
   const openedPage = opened.status === 200 ? parseChanges(opened.json) : null;
@@ -279,7 +282,7 @@ async function runChangeLog(ctx: WorkloadContext): Promise<WorkloadOutcome> {
   async function waitForReader(): Promise<void> {
     let spins = 0;
 
-    while (committed - observed > aheadLimit && !expired) {
+    while (changeLogWriterShouldWait(committed, observed, ctx.changeLogMax) && !expired && !benchmarkAborted()) {
       spins += 1;
 
       if (spins > 10_000) {
@@ -318,7 +321,11 @@ async function runChangeLog(ctx: WorkloadContext): Promise<WorkloadOutcome> {
   }
 
   async function pollOnce(into: Sample[] | null): Promise<void> {
-    const result = await timedCall(into, () => ctx.client.request("GET", changesPath(ctx.collection, after, 100)));
+    const result = await timedCall(
+      into,
+      () => ctx.client.request("GET", changesPath(ctx.collection, after, 100)),
+      (response) => parseChanges(response.json) !== null,
+    );
 
     if (result === null) {
       return;
@@ -373,16 +380,19 @@ async function runChangeLog(ctx: WorkloadContext): Promise<WorkloadOutcome> {
   const elapsedMs = performance.now() - timedStart;
 
   let filling = true;
+  let fillFailed = false;
   const fillPoller = (async () => {
-    while (filling && !expired) {
+    while (filling && !expired && !benchmarkAborted()) {
       await pollOnce(null);
     }
-  })();
+  })().catch(() => {
+    fillFailed = true;
+  });
   let attempts = 0;
   const attemptCap = (ctx.changeLogMax + 1) * 3;
 
   try {
-    while (committed <= ctx.changeLogMax && !expired && attempts < attemptCap) {
+    while (committed <= ctx.changeLogMax && !expired && !benchmarkAborted() && attempts < attemptCap) {
       attempts += 1;
       await writeOne(null);
     }
@@ -391,6 +401,10 @@ async function runChangeLog(ctx: WorkloadContext): Promise<WorkloadOutcome> {
   }
 
   await fillPoller;
+
+  if (fillFailed) {
+    failures.push({ check: "change-log-skip", message: "change-log reader failed" });
+  }
 
   let drain = 0;
 
@@ -461,36 +475,45 @@ async function runMixed(ctx: WorkloadContext, concurrency: number): Promise<Work
 
   const rngs = rngPerWorker(ctx.seed + concurrency * 17, concurrency);
   const samples: Sample[] = [];
-  let measuring = false;
+  let measureStart = 0;
   let probeDone = false;
   const stopAt = { t: Number.POSITIVE_INFINITY };
   let probeSerial = 0;
-  const workers = Promise.all(
+  const workers = Promise.allSettled(
     Array.from({ length: concurrency }, (_, index) =>
       (async () => {
-        while (performance.now() < stopAt.t || !probeDone) {
-          await mixedOp(ctx, index, measuring ? samples : null, rngs[index] ?? mulberry32(ctx.seed), owned, stableIds);
+        while (!benchmarkAborted()) {
+          const now = performance.now();
+
+          if (now >= stopAt.t && probeDone) {
+            break;
+          }
+
+          const count = countsTowardThroughput(now, measureStart, stopAt.t);
+          await mixedOp(ctx, index, count ? samples : null, rngs[index] ?? mulberry32(ctx.seed), owned, stableIds);
         }
       })(),
     ),
   );
-  let started = performance.now();
 
   try {
     if (ctx.warmupMs > 0) {
       const warmupEnd = performance.now() + ctx.warmupMs;
 
-      while (performance.now() < warmupEnd) {
+      while (performance.now() < warmupEnd && !benchmarkAborted()) {
         await delay(5);
       }
     }
 
-    measuring = true;
-    started = performance.now();
-    stopAt.t = started + ctx.durationMs;
-    const half = started + ctx.durationMs / 2;
+    measureStart = performance.now();
+    stopAt.t = measureStart + ctx.durationMs;
+    const half = measureStart + ctx.durationMs / 2;
 
     do {
+      if (benchmarkAborted()) {
+        break;
+      }
+
       await probePut(ctx, failures, ran, () => {
         probeSerial += 1;
 
@@ -513,8 +536,11 @@ async function runMixed(ctx: WorkloadContext, concurrency: number): Promise<Work
       });
     } while (performance.now() < half);
 
-    await probeList(ctx, stableIds, failures, ran);
-    await probeChanges(ctx, failures, ran);
+    if (!benchmarkAborted()) {
+      await probeList(ctx, stableIds, failures, ran);
+      await probeChanges(ctx, failures, ran);
+    }
+
     failures.push(
       ...requireChecks(ran, [
         "put-visible",
@@ -532,10 +558,24 @@ async function runMixed(ctx: WorkloadContext, concurrency: number): Promise<Work
       stopAt.t = performance.now();
     }
 
-    await workers;
+    failures.push(...workerFailures(await workers));
   }
 
-  return { samples, elapsedMs: performance.now() - started, failures: dedupe(failures) };
+  const elapsedMs = measureStart === 0 ? 0 : measurementWindowMs(measureStart, stopAt.t);
+
+  return { samples, elapsedMs, failures: dedupe(failures) };
+}
+
+export function workerFailures(results: readonly PromiseSettledResult<unknown>[]): CorrectnessFailure[] {
+  const failures: CorrectnessFailure[] = [];
+
+  for (const result of results) {
+    if (result.status === "rejected") {
+      failures.push({ check: "workload", message: "request failed" });
+    }
+  }
+
+  return failures;
 }
 
 async function mixedOp(
@@ -693,6 +733,7 @@ async function probeStale(
     return;
   }
 
+  const tail = await liveChangeTail(ctx);
   const stale = await putRecord(ctx, id, document("probe", 3, serial), { "if-match": `"${createdRecord.version}"` });
   const after = await ctx.client.request("GET", recordPath(ctx.collection, id));
   const afterRecord = parseRecord(after.json);
@@ -704,6 +745,14 @@ async function probeStale(
       afterStatus: after.status,
       ...(afterRecord !== null ? { after: afterRecord } : {}),
     }),
+  );
+  await assertNoFurtherChange(
+    ctx,
+    tail,
+    id,
+    failures,
+    "stale-if-match",
+    "stale If-Match appended a change-log entry",
   );
 }
 
@@ -727,6 +776,7 @@ async function probeReplay(
     return;
   }
 
+  const tail = await liveChangeTail(ctx);
   const replay = await putRecord(ctx, id, data, { "idempotency-key": key });
   const replayRecord = parseRecord(replay.json);
   const read = await ctx.client.request("GET", recordPath(ctx.collection, id));
@@ -734,17 +784,24 @@ async function probeReplay(
 
   if (replayRecord === null) {
     failures.push({ check: "idempotency-replay", message: "idempotent replay did not return a record" });
-
-    return;
+  } else {
+    failures.push(
+      ...checkIdempotentReplay({
+        first: { status: first.status, version: firstRecord.version, data },
+        replay: { status: replay.status, version: replayRecord.version, data: replayRecord.data },
+        getStatus: read.status,
+        ...(readRecord !== null ? { get: { version: readRecord.version, data: readRecord.data } } : {}),
+      }),
+    );
   }
 
-  failures.push(
-    ...checkIdempotentReplay({
-      first: { status: first.status, version: firstRecord.version, data },
-      replay: { status: replay.status, version: replayRecord.version, data: replayRecord.data },
-      getStatus: read.status,
-      ...(readRecord !== null ? { get: { version: readRecord.version, data: readRecord.data } } : {}),
-    }),
+  await assertNoFurtherChange(
+    ctx,
+    tail,
+    id,
+    failures,
+    "idempotency-replay",
+    "idempotent replay appended a change-log entry",
   );
 }
 
@@ -766,18 +823,24 @@ async function probeList(
       params.set("cursor", cursor);
     }
 
-    const result = await ctx.client.request("GET", `/v1/collections/${ctx.collection}/records?${params.toString()}`);
+    let result: HttpResult;
 
-    if (result.status !== 200) {
-      failures.push({ check: "list-walk-skip", message: `stable list returned HTTP ${result.status}` });
+    try {
+      result = await ctx.client.request("GET", `/v1/collections/${ctx.collection}/records?${params.toString()}`);
+    } catch (error) {
+      if (error instanceof BenchRequestError) {
+        failures.push(...listWalkRequiredFailure(true));
 
-      return;
+        return;
+      }
+
+      throw error;
     }
 
-    const parsed = parseList(result.json);
+    const parsed = result.status === 200 ? parseList(result.json) : null;
 
     if (parsed === null) {
-      failures.push({ check: "list-walk-skip", message: "stable list page was not readable" });
+      failures.push(...listWalkRequiredFailure(true));
 
       return;
     }
@@ -931,6 +994,86 @@ async function followChanges(
   return { entries };
 }
 
+async function liveChangeTail(ctx: WorkloadContext): Promise<string | null> {
+  try {
+    return await readChangeTail(ctx);
+  } catch (error) {
+    if (error instanceof BenchRequestError) {
+      return null;
+    }
+
+    throw error;
+  }
+}
+
+async function assertNoFurtherChange(
+  ctx: WorkloadContext,
+  tail: string | null,
+  id: string,
+  failures: CorrectnessFailure[],
+  check: string,
+  message: string,
+): Promise<void> {
+  if (tail === null) {
+    failures.push({ check, message: "change log was not readable, so an extra entry could not be ruled out" });
+
+    return;
+  }
+
+  const entries = await changeEntriesForId(ctx, tail, id);
+
+  if (entries === null) {
+    failures.push({ check, message: "change log was not readable, so an extra entry could not be ruled out" });
+
+    return;
+  }
+
+  failures.push(...checkNoExtraChangeForRecord(entries, id, check, message));
+}
+
+async function changeEntriesForId(ctx: WorkloadContext, after: string, id: string): Promise<ChangeEntryView[] | null> {
+  const matched: ChangeEntryView[] = [];
+  let cursor = after;
+
+  for (let page = 0; page < 30; page += 1) {
+    let result: HttpResult;
+
+    try {
+      result = await ctx.client.request("GET", changesPath(ctx.collection, cursor, 100));
+    } catch (error) {
+      if (error instanceof BenchRequestError) {
+        return null;
+      }
+
+      throw error;
+    }
+
+    if (result.status !== 200) {
+      return null;
+    }
+
+    const parsed = parseChanges(result.json);
+
+    if (parsed === null) {
+      return null;
+    }
+
+    for (const entry of parsed.changes) {
+      if (entry.id === id) {
+        matched.push(entry);
+      }
+    }
+
+    if (parsed.changes.length < 100) {
+      return matched;
+    }
+
+    cursor = parsed.nextPosition;
+  }
+
+  return matched;
+}
+
 async function walkList(
   ctx: WorkloadContext,
   samples: Sample[] | null,
@@ -949,18 +1092,15 @@ async function walkList(
       params.set("cursor", cursor);
     }
 
-    const result = await timedCall(samples, () =>
-      ctx.client.request("GET", `/v1/collections/${ctx.collection}/records?${params.toString()}`),
+    const result = await timedCall(
+      samples,
+      () => ctx.client.request("GET", `/v1/collections/${ctx.collection}/records?${params.toString()}`),
+      (response) => parseList(response.json) !== null,
     );
-
-    if (result === null || result.status !== 200) {
-      return;
-    }
-
-    const parsed = parseList(result.json);
+    const parsed = result !== null && result.status === 200 ? parseList(result.json) : null;
 
     if (parsed === null) {
-      failures.push({ check: "list-walk-skip", message: "list page was not readable" });
+      failures.push(...listWalkRequiredFailure(complete));
 
       return;
     }
@@ -990,7 +1130,11 @@ async function walkList(
 
 async function oneFilteredPage(ctx: WorkloadContext, samples: Sample[] | null): Promise<void> {
   const params = new URLSearchParams({ limit: String(PAGE_LIMIT), "filter[status]": "paid" });
-  await timedCall(samples, () => ctx.client.request("GET", `/v1/collections/${ctx.collection}/records?${params.toString()}`));
+  await timedCall(
+    samples,
+    () => ctx.client.request("GET", `/v1/collections/${ctx.collection}/records?${params.toString()}`),
+    (response) => parseList(response.json) !== null,
+  );
 }
 
 async function seedRecords(
@@ -1020,7 +1164,7 @@ async function runFor(
     await Promise.all(
       Array.from({ length: ctx.concurrency }, (_, index) =>
         (async () => {
-          while (performance.now() < warmupEnd) {
+          while (performance.now() < warmupEnd && !benchmarkAborted()) {
             await worker(index, null);
           }
         })(),
@@ -1034,7 +1178,7 @@ async function runFor(
   await Promise.all(
     Array.from({ length: ctx.concurrency }, (_, index) =>
       (async () => {
-        while (performance.now() < end) {
+        while (performance.now() < end && !benchmarkAborted()) {
           await worker(index, samples);
         }
       })(),
@@ -1056,12 +1200,17 @@ async function putRecord(
   });
 }
 
-async function timedCall(samples: Sample[] | null, fn: () => Promise<HttpResult>): Promise<HttpResult | null> {
+async function timedCall(
+  samples: Sample[] | null,
+  fn: () => Promise<HttpResult>,
+  parseable?: (result: HttpResult) => boolean,
+): Promise<HttpResult | null> {
   const start = performance.now();
 
   try {
     const result = await fn();
-    pushSample(samples, performance.now() - start, result);
+    const parsed = parseable === undefined || result.status < 200 || result.status >= 300 || parseable(result);
+    pushSample(samples, performance.now() - start, result, parsed);
 
     return result;
   } catch (error) {
@@ -1075,7 +1224,7 @@ async function timedCall(samples: Sample[] | null, fn: () => Promise<HttpResult>
   }
 }
 
-function pushSample(samples: Sample[] | null, latencyMs: number, result: HttpResult | string): void {
+function pushSample(samples: Sample[] | null, latencyMs: number, result: HttpResult | string, parsed = true): void {
   if (samples === null) {
     return;
   }
@@ -1086,13 +1235,20 @@ function pushSample(samples: Sample[] | null, latencyMs: number, result: HttpRes
     return;
   }
 
-  if (result.status >= 200 && result.status < 300) {
+  const outcome = httpSample(result.status, parsed, result.errorCode);
+
+  if (outcome.ok) {
     samples.push({ ok: true, latencyMs, status: result.status });
 
     return;
   }
 
-  samples.push({ ok: false, latencyMs, status: result.status, code: result.errorCode ?? "unknown" });
+  samples.push({
+    ok: false,
+    latencyMs,
+    status: result.status,
+    ...(outcome.code !== undefined ? { code: outcome.code } : {}),
+  });
 }
 
 function ensureWork(name: string, outcome: WorkloadOutcome): WorkloadOutcome {
@@ -1113,7 +1269,7 @@ function rngPerWorker(seed: number, concurrency: number): Array<() => number> {
 async function loopUntil(durationMs: number, step: () => Promise<void>): Promise<void> {
   const end = performance.now() + durationMs;
 
-  while (performance.now() < end) {
+  while (performance.now() < end && !benchmarkAborted()) {
     await step();
   }
 }

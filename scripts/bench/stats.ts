@@ -128,6 +128,29 @@ export function compareOps(memoryOps: number, postgresOps: number, noiseRatio: n
   return delta > 0 ? "better" : "worse";
 }
 
+/** A 2xx body that is not a page is an error sample, not a successful op. The code is generic. */
+export function httpSample(status: number, parsed: boolean, errorCode?: string): { ok: boolean; code?: string } {
+  if (status >= 200 && status < 300 && parsed) {
+    return { ok: true };
+  }
+
+  if (status >= 200 && status < 300) {
+    return { ok: false, code: "malformed_response" };
+  }
+
+  return { ok: false, code: errorCode ?? "unknown" };
+}
+
+/** Samples taken at or after `stopAt` belong to probe overshoot, not the measured window. */
+export function countsTowardThroughput(now: number, measureStart: number, stopAt: number): boolean {
+  return measureStart > 0 && now >= measureStart && now < stopAt;
+}
+
+/** The mixed row uses this window, not the time until correctness probes return. */
+export function measurementWindowMs(measureStart: number, stopAt: number): number {
+  return stopAt - measureStart;
+}
+
 function roundLatency(value: number | null): number | null {
   if (value === null) {
     return null;

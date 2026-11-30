@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 
 import { redactSecrets } from "./bench/config.js";
 import { createDefaultIo, main } from "./bench/main.js";
+import { installBenchmarkSignalHandlers } from "./bench/signals.js";
 
 function isDirectRun(): boolean {
   const arg = process.argv[1];
@@ -23,6 +24,8 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
+  installBenchmarkSignalHandlers();
+
   try {
     process.exitCode = await main(process.env, process.argv.slice(2), createDefaultIo());
   } catch (error) {
