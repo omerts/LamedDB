@@ -6,9 +6,19 @@
 
 type AsyncCleanup = () => Promise<void>;
 
+interface InFlightCreate {
+  /** Resolves when the create request has returned or thrown. */
+  settled: Promise<void>;
+  /** DELETE attempted only after `settled`. Errors stay inside the callback. */
+  deleteAfter: () => Promise<void>;
+}
+
 const collectionDeletes = new Set<AsyncCleanup>();
+const inflightCreates = new Set<InFlightCreate>();
 const serverStops = new Set<AsyncCleanup>();
 const processGroups = new Set<number>();
+
+const CLEANUP_TIMEOUT_MS = 5_000;
 
 let aborting = false;
 let pendingExitCode = 0;
@@ -16,6 +26,11 @@ let handlersInstalled = false;
 
 export function benchmarkAborted(): boolean {
   return aborting;
+}
+
+/** False once SIGINT or SIGTERM has been handled. Callers must not start new work. */
+export function shouldStartCollection(): boolean {
+  return !aborting;
 }
 
 /** 130 for SIGINT and 143 for SIGTERM, once a signal has been handled. */
@@ -48,6 +63,18 @@ export function trackCollectionDelete(remove: AsyncCleanup): () => void {
   };
 }
 
+/**
+ * Register a create that is already in flight.
+ * Interrupt cleanup waits for `settled`, then calls `deleteAfter`.
+ */
+export function trackInFlightCreate(create: InFlightCreate): () => void {
+  inflightCreates.add(create);
+
+  return () => {
+    inflightCreates.delete(create);
+  };
+}
+
 export function trackServerStop(stop: AsyncCleanup): () => void {
   serverStops.add(stop);
 
@@ -64,16 +91,32 @@ export function untrackProcessGroup(pid: number): void {
   processGroups.delete(pid);
 }
 
-/** Delete throwaway collections, then stop spawned servers. Errors stay internal. */
-export async function cleanupBenchmarkProcess(): Promise<void> {
+/**
+ * Delete throwaway collections, then stop spawned servers.
+ * In-flight creates are deleted only after the create request settles.
+ * An unresponsive create or delete does not wait past `timeoutMs`.
+ * Errors stay internal and are not logged.
+ */
+export async function cleanupBenchmarkProcess(options?: { timeoutMs?: number }): Promise<void> {
+  const deadline = Date.now() + (options?.timeoutMs ?? CLEANUP_TIMEOUT_MS);
+
   const deletes = [...collectionDeletes];
   collectionDeletes.clear();
 
   for (const remove of deletes) {
-    try {
-      await remove();
-    } catch {
-      // Best effort. The message is not logged; it can contain a target.
+    await runWithin(remove, remaining(deadline));
+  }
+
+  while (inflightCreates.size > 0 && Date.now() < deadline) {
+    const batch = [...inflightCreates];
+
+    for (const create of batch) {
+      inflightCreates.delete(create);
+    }
+
+    for (const create of batch) {
+      await waitAtMost(create.settled, remaining(deadline));
+      await runWithin(create.deleteAfter, remaining(deadline));
     }
   }
 
@@ -81,10 +124,55 @@ export async function cleanupBenchmarkProcess(): Promise<void> {
   serverStops.clear();
 
   for (const stop of stops) {
-    try {
-      await stop();
-    } catch {
-      // The exit handler still signals any group that is left.
+    await waitAtMost(stop(), 1_000);
+  }
+}
+
+function remaining(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
+async function runWithin(start: () => Promise<void>, ms: number): Promise<void> {
+  let work: Promise<void>;
+
+  try {
+    work = start();
+  } catch {
+    return;
+  }
+
+  if (ms <= 0) {
+    void work.then(
+      () => undefined,
+      () => undefined,
+    );
+
+    return;
+  }
+
+  await waitAtMost(work, ms);
+}
+
+async function waitAtMost(work: Promise<void>, ms: number): Promise<void> {
+  if (ms <= 0) {
+    return;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+
+  try {
+    await Promise.race([
+      work.then(
+        () => undefined,
+        () => undefined,
+      ),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
     }
   }
 }
@@ -139,6 +227,7 @@ export function resetBenchmarkSignalsForTests(): void {
   aborting = false;
   pendingExitCode = 0;
   collectionDeletes.clear();
+  inflightCreates.clear();
   serverStops.clear();
   processGroups.clear();
 }

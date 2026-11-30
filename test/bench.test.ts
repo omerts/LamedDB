@@ -51,7 +51,9 @@ import {
   cleanupBenchmarkProcess,
   handleBenchmarkSignal,
   resetBenchmarkSignalsForTests,
+  shouldStartCollection,
   trackCollectionDelete,
+  trackInFlightCreate,
   trackServerStop,
 } from "../scripts/bench/signals.js";
 import { compareOps, countsTowardThroughput, httpSample, measurementWindowMs, percentile, summarize, type Sample } from "../scripts/bench/stats.js";
@@ -721,6 +723,81 @@ describe("benchmark review fixes", () => {
     expect(httpSample(500, true, "internal")).toEqual({ ok: false, code: "internal" });
     expect(JSON.stringify(httpSample(200, false))).not.toContain(SECRET_URL);
     expect(httpSample(200, false).code).toBe("malformed_response");
+  });
+
+  it("deletes a collection whose create commits after the interrupt, and does not start the next one", async () => {
+    resetBenchmarkSignalsForTests();
+    const calls: string[] = [];
+    let releaseCreate: () => void = () => {};
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const first = withCollection(
+      {
+        async request(method: string, path: string) {
+          calls.push(`${method} ${path}`);
+
+          if (method === "POST") {
+            await createGate;
+
+            return { status: 201 };
+          }
+
+          return { status: 204 };
+        },
+      },
+      "benchinflight",
+      async () => ({ samples: [{ ok: true, latencyMs: 1, status: 200 }], elapsedMs: 1, failures: [] }),
+    );
+
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+    expect(calls).toEqual(["POST /v1/collections"]);
+
+    handleBenchmarkSignal("SIGINT");
+    expect(shouldStartCollection()).toBe(false);
+    const cleanup = cleanupBenchmarkProcess({ timeoutMs: 2_000 });
+    const second = await withCollection(
+      {
+        async request(method: string, path: string) {
+          calls.push(`next ${method} ${path}`);
+
+          return { status: 201 };
+        },
+      },
+      "benchnext",
+      async () => ({ samples: [], elapsedMs: 0, failures: [] }),
+    );
+
+    expect(second.failures).toEqual([{ check: "workload", message: "benchmark interrupted" }]);
+    expect(calls.filter((call) => call.startsWith("DELETE"))).toEqual([]);
+    expect(calls.some((call) => call.includes("benchnext"))).toBe(false);
+
+    releaseCreate();
+    await first;
+    await cleanup;
+
+    expect(calls.some((call) => call === "DELETE /v1/collections/benchinflight")).toBe(true);
+    expect(calls.some((call) => call.includes(SECRET_URL))).toBe(false);
+  });
+
+  it("stops spawned servers when an in-flight create does not settle in time", async () => {
+    resetBenchmarkSignalsForTests();
+    const stopped: string[] = [];
+    trackInFlightCreate({
+      settled: new Promise(() => {}),
+      deleteAfter: async () => {},
+    });
+    trackServerStop(async () => {
+      stopped.push("server");
+    });
+
+    const started = Date.now();
+    await cleanupBenchmarkProcess({ timeoutMs: 40 });
+
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(stopped).toEqual(["server"]);
   });
 
   it("deletes tracked collections and stops spawned servers on interrupt cleanup", async () => {

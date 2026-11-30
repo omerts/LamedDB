@@ -25,7 +25,7 @@ import {
   type WorkloadReport,
 } from "./report.js";
 import { RECORD_FIELDS } from "./seed.js";
-import { benchmarkExitCode, trackCollectionDelete } from "./signals.js";
+import { benchmarkExitCode, shouldStartCollection, trackInFlightCreate } from "./signals.js";
 import { startBenchServer } from "./server.js";
 import { summarize } from "./stats.js";
 import { runWorkload, type WorkloadOutcome } from "./workloads.js";
@@ -57,6 +57,10 @@ export async function main(env: Env, args: readonly string[], io: BenchIo, runne
   const layouts: LayoutReport[] = [];
 
   for (const layout of config.layouts) {
+    if (!shouldStartCollection()) {
+      break;
+    }
+
     if (!layout.run) {
       io.stderr(skipLine(layout));
       layouts.push(skippedLayoutReport(layout));
@@ -134,6 +138,10 @@ export function createDefaultIo(): BenchIo {
 
 /** One layout against a server this process starts, or against LAMEDDB_URL. */
 export async function runLayout(config: BenchConfig, layout: LayoutSpec): Promise<LayoutReport> {
+  if (!shouldStartCollection()) {
+    return skippedLayoutReport({ ...layout, run: false, skipReason: "benchmark interrupted" });
+  }
+
   if (config.mode === "external") {
     if (config.baseUrl === undefined) {
       throw new Error("benchmark: running server URL is missing");
@@ -180,6 +188,10 @@ async function runAgainst(
   const workloads: WorkloadReport[] = [];
 
   for (const name of config.workloads) {
+    if (!shouldStartCollection()) {
+      break;
+    }
+
     const concurrency = concurrencyFor(name, config.settings.concurrency);
     const collection = collectionName(name);
     const before = pid === null ? null : readProcSample(pid);
@@ -214,6 +226,14 @@ export async function withCollection(
   name: string,
   fn: () => Promise<WorkloadOutcome>,
 ): Promise<WorkloadOutcome> {
+  if (!shouldStartCollection()) {
+    return {
+      samples: [],
+      elapsedMs: 0,
+      failures: [{ check: "workload", message: "benchmark interrupted" }],
+    };
+  }
+
   const collectionPath = `/v1/collections/${name}`;
   let attempted = false;
   let outcome: WorkloadOutcome = {
@@ -221,12 +241,19 @@ export async function withCollection(
     elapsedMs: 0,
     failures: [{ check: "collection-create", message: "request failed" }],
   };
-  const untrack = trackCollectionDelete(async () => {
-    try {
-      await client.request("DELETE", collectionPath);
-    } catch {
-      // Interrupt cleanup is best effort. Do not log the error.
-    }
+  let resolveSettled = (): void => {};
+  const settled = new Promise<void>((resolve) => {
+    resolveSettled = resolve;
+  });
+  const untrack = trackInFlightCreate({
+    settled,
+    deleteAfter: async () => {
+      try {
+        await client.request("DELETE", collectionPath);
+      } catch {
+        // Interrupt cleanup is best effort. Do not log the error.
+      }
+    },
   });
 
   try {
@@ -259,6 +286,8 @@ export async function withCollection(
       failures: [{ check: "collection-create", message: workloadFailure(error) }],
     };
   } finally {
+    resolveSettled();
+
     if (attempted) {
       try {
         const removed = await client.request("DELETE", collectionPath);
