@@ -1109,6 +1109,11 @@ describe("collections API", () => {
     expect(Object.getOwnPropertyDescriptor(created.fields, "__proto__")?.value).toBe("integer");
     expect(created.fields["__proto__"]).toBe("integer");
 
+    const readOrders = await db.admin.getCollection("orders");
+
+    expect(readOrders).toEqual(created);
+    expect(Object.getOwnPropertyDescriptor(readOrders.fields, "__proto__")?.value).toBe("integer");
+
     const orders = db.collection("orders");
     const wrong = ownRecord<JsonValue>([
       ["status", "open"],
@@ -1145,6 +1150,16 @@ describe("collections API", () => {
 
     expect(Object.getOwnPropertyDescriptor(aliased.aliases, "__proto__")?.value).toBe("status");
     expect(Object.getPrototypeOf(aliased.aliases)).toBe(Object.prototype);
+
+    const readAliased = await db.admin.getCollection("tickets");
+
+    if (readAliased.aliases === undefined) {
+      throw new Error("expected the alias to be returned");
+    }
+
+    expect(readAliased).toEqual(aliased);
+    expect(Object.getOwnPropertyDescriptor(readAliased.aliases, "__proto__")?.value).toBe("status");
+    expect(Object.getPrototypeOf(readAliased.aliases)).toBe(Object.prototype);
 
     const tickets = db.collection("tickets");
 
@@ -1210,6 +1225,285 @@ describe("collections API", () => {
 
     expect(written.data.status).toBe("open\n\u0001");
     await expect(orders.get("ord_1")).resolves.toEqual(written);
+  });
+
+  it("returns the collection declaration from HTTP and the SDK", async () => {
+    const orders = await db.admin.createCollection("orders", {
+      fields: { status: "string", totalCents: "integer" },
+      aliases: { amount: "totalCents" },
+    });
+    const tickets = await db.admin.createCollection("tickets", { fields: { status: "string" } });
+    const record = await db.collection("orders").put("ord_123", { status: "open", totalCents: 10 }, { idempotencyKey: "kept" });
+    const before = await db.collection("orders").changes();
+
+    const ordersHttp = await fetch(`${running?.url}/v1/collections/orders`);
+    const ticketsHttp = await fetch(`${running?.url}/v1/collections/tickets`);
+    const encoded = await fetch(`${running?.url}/v1/collections/ord%65rs`);
+
+    expect(ordersHttp.status).toBe(200);
+    expect(ticketsHttp.status).toBe(200);
+    expect(encoded.status).toBe(200);
+    await expect(ordersHttp.json()).resolves.toEqual(orders);
+    await expect(ticketsHttp.json()).resolves.toEqual(tickets);
+    await expect(encoded.json()).resolves.toEqual(orders);
+    expect(Object.keys(tickets)).toEqual(["name", "fields"]);
+
+    let seen: { method: string; url: string; body: RequestInit["body"]; headers: Headers } | undefined;
+    const client = new LamedDB({
+      baseUrl: running?.url ?? "http://127.0.0.1:9",
+      apiKey: TEST_API_KEY,
+      fetch: async (input, init) => {
+        seen = {
+          method: init?.method ?? "",
+          url: String(input),
+          body: init?.body,
+          headers: new Headers(init?.headers),
+        };
+
+        return fetch(input, init);
+      },
+    });
+
+    await expect(client.admin.getCollection("orders")).resolves.toEqual(orders);
+    await expect(db.admin.getCollection("tickets")).resolves.toEqual(tickets);
+    expect(seen).toMatchObject({
+      method: "GET",
+      url: `${running?.url}/v1/collections/orders`,
+    });
+    expect(seen?.body).toBeUndefined();
+    expect(seen?.headers.get("authorization")).toBe(`Bearer ${TEST_API_KEY}`);
+    expect(seen?.headers.has("content-type")).toBe(false);
+    expect(seen?.headers.has("if-match")).toBe(false);
+    expect(seen?.headers.has("if-none-match")).toBe(false);
+    expect(seen?.headers.has("idempotency-key")).toBe(false);
+    await expect(db.collection("orders").changes()).resolves.toEqual(before);
+    await expect(db.collection("orders").get("ord_123")).resolves.toEqual(record);
+    await expect(
+      db.collection("orders").put("ord_123", { status: "open", totalCents: 10 }, { idempotencyKey: "kept" }),
+    ).resolves.toEqual(record);
+  });
+
+  it("returns 404 for a missing collection from HTTP and the SDK and leaves another collection in place", async () => {
+    const orders = await db.admin.createCollection("orders", {
+      fields: { status: "string" },
+      aliases: { state: "status" },
+    });
+    const record = await db.collection("orders").put("ord_123", { status: "open" }, { idempotencyKey: "kept" });
+
+    const missing = await fetch(`${running?.url}/v1/collections/missing`);
+
+    expect(missing.status).toBe(404);
+    await expect(missing.json()).resolves.toEqual({
+      error: {
+        code: "not_found",
+        message: 'Collection "missing" does not exist.',
+      },
+    });
+    await expect(db.admin.getCollection("missing")).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+      message: 'Collection "missing" does not exist.',
+    });
+    await expect(db.admin.getCollection("orders")).resolves.toEqual(orders);
+    await expect(db.collection("orders").get("ord_123")).resolves.toEqual(record);
+    await expect(
+      db.collection("orders").put("ord_123", { status: "open" }, { idempotencyKey: "kept" }),
+    ).resolves.toEqual(record);
+  });
+
+  it("returns 400 for a bad collection name from HTTP and the SDK and does not send the SDK request", async () => {
+    const orders = await db.admin.createCollection("orders", { fields: { status: "string" } });
+    const cases = [
+      {
+        path: "/v1/collections/1orders",
+        message:
+          'Collection name "1orders" is not allowed. Use a letter, then letters, digits, underscores, or hyphens, up to 63 characters.',
+      },
+      {
+        path: "/v1/collections/%31orders",
+        message:
+          'Collection name "1orders" is not allowed. Use a letter, then letters, digits, underscores, or hyphens, up to 63 characters.',
+      },
+      {
+        path: "/v1/collections/%",
+        message: "Path segment is not valid percent-encoding.",
+      },
+    ];
+
+    for (const entry of cases) {
+      const response = await fetch(`${running?.url}${entry.path}`);
+
+      expect(response.status, entry.path).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: {
+          code: "invalid_argument",
+          message: entry.message,
+        },
+      });
+    }
+
+    let calls = 0;
+    const client = new LamedDB({
+      baseUrl: "http://127.0.0.1:9",
+      apiKey: TEST_API_KEY,
+      fetch: async () => {
+        calls += 1;
+
+        throw new Error("getCollection should not be sent");
+      },
+    });
+
+    await expect(client.admin.getCollection(undefined as unknown as string)).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: "Collection name must be a string.",
+    });
+    await expect(client.admin.getCollection(12 as unknown as string)).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: "Collection name must be a string.",
+    });
+    await expect(client.admin.getCollection("")).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message:
+        'Collection name "" is not allowed. Use a letter, then letters, digits, underscores, or hyphens, up to 63 characters.',
+    });
+    await expect(client.admin.getCollection("1orders")).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message:
+        'Collection name "1orders" is not allowed. Use a letter, then letters, digits, underscores, or hyphens, up to 63 characters.',
+    });
+    expect(calls).toBe(0);
+    await expect(db.admin.getCollection("orders")).resolves.toEqual(orders);
+  });
+
+  it("returns 400 for a query, a body, If-Match, If-None-Match, and Idempotency-Key and leaves the collection unchanged", async () => {
+    const orders = await db.admin.createCollection("orders", {
+      fields: { status: "string", totalCents: "integer" },
+      aliases: { amount: "totalCents" },
+    });
+    const record = await db.collection("orders").put(
+      "ord_123",
+      { status: "open", totalCents: 10 },
+      { idempotencyKey: "kept" },
+    );
+    const url = `${running?.url}/v1/collections/orders`;
+    const cases: { url: string; init: RequestInit; message: string }[] = [
+      {
+        url: `${url}?limit=1`,
+        init: { method: "GET" },
+        message: 'Unknown query parameter "limit".',
+      },
+      {
+        url: `${url}?cursor=abc`,
+        init: { method: "GET" },
+        message: 'Unknown query parameter "cursor".',
+      },
+      {
+        url: `${url}?extra=1`,
+        init: { method: "GET" },
+        message: 'Unknown query parameter "extra".',
+      },
+      {
+        url,
+        init: { method: "GET", headers: { "if-match": '"1"' } },
+        message: "If-Match is not supported yet. Conditional replaces are a follow-up.",
+      },
+      {
+        url,
+        init: { method: "GET", headers: { "if-match": "*" } },
+        message: "If-Match is not supported yet. Conditional replaces are a follow-up.",
+      },
+      {
+        url,
+        init: { method: "GET", headers: { "if-none-match": "*" } },
+        message: "If-None-Match is not supported on this request.",
+      },
+      {
+        url,
+        init: { method: "GET", headers: { "if-none-match": '"1"' } },
+        message: "If-None-Match is not supported on this request.",
+      },
+      {
+        url,
+        init: { method: "GET", headers: { "idempotency-key": "read-orders" } },
+        message: "Idempotency-Key is not supported yet.",
+      },
+    ];
+
+    for (const entry of cases) {
+      const response = await fetch(entry.url, entry.init);
+
+      expect(response.status, entry.message).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: {
+          code: "invalid_argument",
+          message: entry.message,
+        },
+      });
+    }
+
+    const body = await requestWithBody(url, "GET", "{}", { "content-type": "application/json" });
+
+    expect(body.status).toBe(400);
+    expect(body.json).toMatchObject({
+      error: { code: "invalid_argument", message: "GET does not accept a request body." },
+    });
+    await expect(db.admin.getCollection("orders")).resolves.toEqual(orders);
+    await expect(db.collection("orders").get("ord_123")).resolves.toEqual(record);
+    await expect(db.collection("orders").changes()).resolves.toMatchObject({
+      changes: [{ type: "put", id: "ord_123", version: 1 }],
+    });
+    await expect(
+      db.collection("orders").put("ord_123", { status: "open", totalCents: 10 }, { idempotencyKey: "kept" }),
+    ).resolves.toEqual(record);
+  });
+
+  it("returns 405 with Allow GET, DELETE for other methods and leaves the collection unchanged", async () => {
+    const orders = await db.admin.createCollection("orders", { fields: { status: "string" } });
+    const record = await db.collection("orders").put("ord_123", { status: "open" }, { idempotencyKey: "kept" });
+    const url = `${running?.url}/v1/collections/orders`;
+
+    for (const method of ["POST", "PUT", "PATCH", "HEAD"]) {
+      const response = await fetch(url, { method });
+
+      expect(response.status, method).toBe(405);
+      expect(response.headers.get("allow"), method).toBe("GET, DELETE");
+
+      if (method !== "HEAD") {
+        await expect(response.json()).resolves.toEqual({
+          error: { code: "method_not_allowed", message: "Method not allowed." },
+        });
+      }
+    }
+
+    await expect(db.admin.getCollection("orders")).resolves.toEqual(orders);
+    await expect(db.collection("orders").get("ord_123")).resolves.toEqual(record);
+    await expect(
+      db.collection("orders").put("ord_123", { status: "open" }, { idempotencyKey: "kept" }),
+    ).resolves.toEqual(record);
+
+    const removed = await fetch(url, { method: "DELETE" });
+
+    expect(removed.status).toBe(204);
+    await expect(db.admin.getCollection("orders")).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+    });
+  });
+
+  it("returns the new declaration after a collection is deleted and created again", async () => {
+    await db.admin.createCollection("orders", { fields: { status: "string" } });
+    await db.admin.deleteCollection("orders");
+
+    const recreated = await db.admin.createCollection("orders", { fields: { totalCents: "integer" } });
+    const response = await fetch(`${running?.url}/v1/collections/orders`);
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual(recreated);
+    await expect(db.admin.getCollection("orders")).resolves.toEqual(recreated);
   });
 });
 

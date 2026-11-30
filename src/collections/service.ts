@@ -77,6 +77,22 @@ export class CollectionService {
     return requireMethod(route, "createCollection")(collectionName, fields, aliases);
   }
 
+  /**
+   * The declaration returned by create. `revision` stays on the store.
+   */
+  async getCollection(name: string): Promise<CollectionInfo> {
+    const collectionName = parseCollectionName(name);
+
+    const route = this.open("getCollection", collectionName);
+    const collection = await requireMethod(route, "getCollection")(collectionName);
+
+    if (!collection) {
+      throw new LamedError("not_found", `Collection "${collectionName}" does not exist.`);
+    }
+
+    return collectionPayload(collection);
+  }
+
   async deleteCollection(name: string): Promise<void> {
     const collectionName = parseCollectionName(name);
 
@@ -272,6 +288,19 @@ export class CollectionService {
 
     return collection;
   }
+}
+
+function collectionPayload(collection: CollectionState): CollectionInfo {
+  const payload: CollectionInfo = {
+    name: collection.name,
+    fields: collection.fields,
+  };
+
+  if (collection.aliases !== undefined && Object.keys(collection.aliases).length > 0) {
+    payload.aliases = collection.aliases;
+  }
+
+  return payload;
 }
 
 function requireMethod<K extends EngineOperation>(

@@ -100,6 +100,7 @@ describe("API key authentication", () => {
     const created = await started.db.collection("orders").put("ord_123", { status: "open" });
     const routes = [
       { method: "POST", path: "/v1/collections", body: JSON.stringify({ name: "tickets" }) },
+      { method: "GET", path: "/v1/collections/orders" },
       { method: "DELETE", path: "/v1/collections/orders" },
       {
         method: "PUT",
@@ -150,6 +151,61 @@ describe("API key authentication", () => {
     expect(logged).toEqual([]);
     await expect(started.db.collection("orders").get("ord_123")).resolves.toEqual(created);
     await expect(started.db.admin.createCollection("tickets")).resolves.toMatchObject({ name: "tickets" });
+  });
+
+  it("returns 401 for a collection read before the query, headers, body, or storage", async () => {
+    const started = await startTestServer({ apiKeys: [API_KEY] });
+    const blocked = await startTestServer({ apiKeys: [API_KEY], store: explodingStore() });
+
+    running.push(started.server, blocked.server);
+    await started.db.admin.createCollection("orders", {
+      fields: { status: "string" },
+      aliases: { state: "status" },
+    });
+
+    const created = await started.db.collection("orders").put("ord_123", { status: "open" });
+    const missing = await fetch(`${started.server.url}/v1/collections/orders?limit=1`, {
+      headers: { "if-match": '"1"', "if-none-match": "*", "idempotency-key": "read" },
+    });
+    const wrong = await fetch(`${blocked.server.url}/v1/collections/orders`, {
+      headers: { authorization: `Bearer ${OTHER_KEY}` },
+    });
+    const raw = await sendRaw(
+      blocked.server.port,
+      [
+        "GET /v1/collections/orders?x=1 HTTP/1.1",
+        "host: 127.0.0.1",
+        "content-type: application/json",
+        "content-length: 2",
+        'if-match: "1"',
+        "if-none-match: *",
+        "idempotency-key: read",
+        "connection: close",
+        "",
+        "{}",
+      ].join("\r\n"),
+    );
+    const wrongSdk = new LamedDB({ baseUrl: blocked.server.url, apiKey: OTHER_KEY });
+
+    await expectUnauthenticated(missing, [API_KEY]);
+    await expectUnauthenticated(wrong, [API_KEY, OTHER_KEY]);
+    expect(raw.status).toBe(401);
+    expect(raw.headers.toLowerCase()).toContain("www-authenticate: bearer");
+    expect(JSON.parse(raw.body)).toEqual({
+      error: { code: "unauthenticated", message: UNAUTHENTICATED_MESSAGE },
+    });
+    expect(raw.body).not.toContain(API_KEY);
+    await expect(wrongSdk.admin.getCollection("orders")).rejects.toMatchObject({
+      code: "unauthenticated",
+      status: 401,
+      message: UNAUTHENTICATED_MESSAGE,
+    });
+    await expect(started.db.admin.getCollection("orders")).resolves.toEqual({
+      name: "orders",
+      fields: { status: "string" },
+      aliases: { state: "status" },
+    });
+    await expect(started.db.collection("orders").get("ord_123")).resolves.toEqual(created);
   });
 
   it("rejects malformed credentials and does not echo the key", async () => {

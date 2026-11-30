@@ -61,6 +61,7 @@ describe("GET /health", () => {
       ["GET", "/health/"],
       ["GET", "/health/x"],
       ["POST", "/v1/collections"],
+      ["GET", "/v1/collections/orders"],
       ["DELETE", "/v1/collections/orders"],
       ["GET", "/v1/collections/orders/records/a"],
       ["GET", "/v1/collections/orders/changes"],

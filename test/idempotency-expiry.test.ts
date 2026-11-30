@@ -634,10 +634,10 @@ describe("deleting a collection drops its keys", () => {
       });
     }
 
-    const method = await fetch(url);
+    const method = await fetch(url, { method: "PATCH" });
 
     expect(method.status).toBe(405);
-    expect(method.headers.get("allow")).toBe("DELETE");
+    expect(method.headers.get("allow")).toBe("GET, DELETE");
     await expect(method.json()).resolves.toMatchObject({
       error: { code: "method_not_allowed" },
     });

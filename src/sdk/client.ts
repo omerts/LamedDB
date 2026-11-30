@@ -44,6 +44,7 @@ interface Transport {
 export class LamedDB {
   readonly admin: {
     createCollection(name: string, spec?: CollectionSpec): Promise<CollectionInfo>;
+    getCollection(name: string): Promise<CollectionInfo>;
     deleteCollection(name: string): Promise<void>;
   };
 
@@ -72,6 +73,7 @@ export class LamedDB {
     };
     this.admin = {
       createCollection: (name, spec) => createCollection(this.transport, name, spec),
+      getCollection: (name) => getCollection(this.transport, name),
       deleteCollection: (name) => deleteCollection(this.transport, name),
     };
   }
@@ -132,6 +134,21 @@ async function createCollection(
 
   const parsed = await requestJson(transport, "POST", "/v1/collections", body);
 
+  return collectionPayload(parsed);
+}
+
+async function getCollection(transport: Transport, name: string): Promise<CollectionInfo> {
+  const collectionName = parseCollectionName(name);
+  const parsed = await requestJson(
+    transport,
+    "GET",
+    `/v1/collections/${encodeURIComponent(collectionName)}`,
+  );
+
+  return collectionPayload(parsed);
+}
+
+function collectionPayload(parsed: unknown): CollectionInfo {
   if (!isPlainObject(parsed) || typeof parsed.name !== "string" || !isPlainObject(parsed.fields)) {
     throw new LamedError("internal", "Server returned an unexpected collection payload.");
   }
