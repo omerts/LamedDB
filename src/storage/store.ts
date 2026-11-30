@@ -159,7 +159,8 @@ export interface DeleteRecordOptions {
  * retained entry. The log keeps at most the configured number of entries
  * (default 10000). The oldest positions are dropped in that same call.
  * `listChanges` returns entries strictly after `after`, oldest first, at most
- * `limit`, from one snapshot. It does not yield between the retention check
+ * `limit`, from one snapshot. `limit` must be a whole number from 1 to 2147483647.
+ * A larger limit is `invalid_argument` on every engine. It does not yield between the retention check
  * and the page. When `after` is omitted, the page starts at the oldest
  * retained entry. When `after` is set and at least one dropped position is
  * strictly greater than it, the call throws position_expired and returns
@@ -273,13 +274,19 @@ export function resumePosition(after: number | undefined, changes: readonly Stor
   return tail;
 }
 
+/** Largest page `listChanges` accepts. PostgreSQL `LIMIT` is a 32-bit integer. */
+export const MAX_CHANGE_READ_LIMIT = 2_147_483_647;
+
 export function prepareChangeRead(input: ListChangesInput): { after?: number; limit: number } {
   if (!Number.isSafeInteger(input.collectionRevision) || input.collectionRevision < 0) {
     throw new LamedError("invalid_argument", "Collection revision must be a non-negative safe integer.");
   }
 
-  if (!Number.isSafeInteger(input.limit) || input.limit < 1) {
-    throw new LamedError("invalid_argument", "limit must be a positive safe integer.");
+  if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > MAX_CHANGE_READ_LIMIT) {
+    throw new LamedError(
+      "invalid_argument",
+      `limit must be a whole number from 1 to ${MAX_CHANGE_READ_LIMIT}.`,
+    );
   }
 
   if (input.after !== undefined && (!Number.isSafeInteger(input.after) || input.after < 0)) {

@@ -63,8 +63,13 @@ interface StoredCollection {
 interface ChangeLog {
   /** Last committed position. `0` means this collection has no entries yet. */
   next: number;
-  /** Retained entries, oldest first. Positions stay contiguous. */
-  entries: StoredChange[];
+  /**
+   * Retained entries in a ring. Until the cap is reached, `head` is 0 and
+   * `slots` is chronological. After that, `slots[head]` is the oldest entry
+   * and a new write overwrites that slot instead of shifting the rest.
+   */
+  slots: StoredChange[];
+  head: number;
 }
 
 /**
@@ -351,22 +356,28 @@ export class MemoryStore implements Store {
     }
 
     const log = this.changeLogs.get(input.collection);
-    const oldest = log?.entries[0]?.position;
+    const oldest = log === undefined || log.slots.length === 0 ? undefined : log.slots[log.head]?.position;
     const tail = log?.next ?? 0;
 
     assertChangeWindow(read.after, oldest, tail);
 
     const changes: StoredChange[] = [];
 
-    for (const change of log?.entries ?? []) {
-      if (read.after !== undefined && change.position <= read.after) {
-        continue;
-      }
+    if (log !== undefined) {
+      const count = log.slots.length;
 
-      changes.push({ ...change });
+      for (let offset = 0; offset < count; offset += 1) {
+        const change = log.slots[(log.head + offset) % count];
 
-      if (changes.length === read.limit) {
-        break;
+        if (change === undefined || (read.after !== undefined && change.position <= read.after)) {
+          continue;
+        }
+
+        changes.push({ ...change });
+
+        if (changes.length === read.limit) {
+          break;
+        }
       }
     }
 
@@ -423,7 +434,7 @@ export class MemoryStore implements Store {
     let log = this.changeLogs.get(collection);
 
     if (log === undefined) {
-      log = { next: 0, entries: [] };
+      log = { next: 0, slots: [], head: 0 };
       this.changeLogs.set(collection, log);
     }
 
@@ -433,13 +444,22 @@ export class MemoryStore implements Store {
       throw new LamedError("internal", "Change log position is out of range.");
     }
 
+    const entry: StoredChange = { position, type, id, version, time };
+
     log.next = position;
-    log.entries.push({ position, type, id, version, time });
 
-    const overflow = log.entries.length - this.maxChangeLogEntries;
+    if (log.slots.length < this.maxChangeLogEntries) {
+      log.slots.push(entry);
 
-    if (overflow > 0) {
-      log.entries.splice(0, overflow);
+      return;
+    }
+
+    // One slot is replaced. The other retained entries stay where they are.
+    log.slots[log.head] = entry;
+    log.head += 1;
+
+    if (log.head === log.slots.length) {
+      log.head = 0;
     }
   }
 

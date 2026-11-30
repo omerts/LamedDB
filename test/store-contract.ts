@@ -2,18 +2,19 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { LamedError } from "../src/errors.js";
 import { fieldValue } from "../src/storage/query.js";
-import type {
-  AggregateRecordsResult,
-  CollectionState,
-  DeleteRecordOptions,
-  ListChangesInput,
-  ListChangesResult,
-  ListRecordsInput,
-  ListRecordsResult,
-  PutRecordInput,
-  PutRecordResult,
-  Store,
-  StoredChange,
+import {
+  MAX_CHANGE_READ_LIMIT,
+  type AggregateRecordsResult,
+  type CollectionState,
+  type DeleteRecordOptions,
+  type ListChangesInput,
+  type ListChangesResult,
+  type ListRecordsInput,
+  type ListRecordsResult,
+  type PutRecordInput,
+  type PutRecordResult,
+  type Store,
+  type StoredChange,
 } from "../src/storage/store.js";
 import type { AliasMap, ErrorCode, FieldMap, FieldType, JsonObject, JsonValue, RecordEnvelope } from "../src/index.js";
 import type { AggregateSpec, ListPosition, RecordFilter, RecordSort } from "../src/storage/query.js";
@@ -1661,6 +1662,21 @@ export function runStoreContract(
           rejection("invalid_argument"),
         );
         expect(await changes(capped, recreated, { limit: 10 })).toEqual(fresh);
+      });
+
+      it("rejects a limit PostgreSQL cannot express and still returns the log for the largest one it can", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+
+        await put(store, orders, "a", { status: "open" });
+
+        await expect(changes(store, orders, { limit: MAX_CHANGE_READ_LIMIT + 1 })).rejects.toMatchObject({
+          ...rejection("invalid_argument"),
+          message: `limit must be a whole number from 1 to ${MAX_CHANGE_READ_LIMIT}.`,
+        });
+        expect(await changes(store, orders, { limit: MAX_CHANGE_READ_LIMIT })).toMatchObject({
+          changes: [{ position: 1, type: "put", id: "a", version: 1 }],
+          nextPosition: 1,
+        });
       });
 
       it("does not trim the log when a write fails at the cap", async () => {
