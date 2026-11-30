@@ -365,11 +365,23 @@ export class MemoryStore implements Store {
 
     if (log !== undefined) {
       const count = log.slots.length;
+      // Positions are contiguous, so the first newer entry is a fixed offset from the oldest.
+      let start = 0;
 
-      for (let offset = 0; offset < count; offset += 1) {
+      if (read.after !== undefined && oldest !== undefined) {
+        const index = read.after - oldest + 1;
+
+        if (index > count) {
+          start = count;
+        } else if (index > 0) {
+          start = index;
+        }
+      }
+
+      for (let offset = start; offset < count; offset += 1) {
         const change = log.slots[(log.head + offset) % count];
 
-        if (change === undefined || (read.after !== undefined && change.position <= read.after)) {
+        if (change === undefined) {
           continue;
         }
 

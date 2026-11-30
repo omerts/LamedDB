@@ -1664,6 +1664,36 @@ export function runStoreContract(
         expect(await changes(capped, recreated, { limit: 10 })).toEqual(fresh);
       });
 
+      it("returns only newer entries when polling the tail of a full log", async () => {
+        const capped = await createStore({
+          now: () => clock.millis,
+          maxChangeLogEntries: 3,
+        });
+        const orders = await collection(capped, "orders", { status: "string" });
+
+        await put(capped, orders, "a", { status: "open" });
+        await put(capped, orders, "b", { status: "open" });
+        await put(capped, orders, "c", { status: "open" });
+        await put(capped, orders, "d", { status: "open" });
+
+        const full = await changes(capped, orders, { limit: 10 });
+        const tail = full.nextPosition;
+
+        expect(full.changes.map((change) => change.position)).toEqual([2, 3, 4]);
+        expect(tail).toBe(4);
+
+        await put(capped, orders, "e", { status: "open" });
+
+        const polled = await changes(capped, orders, { after: tail, limit: 10 });
+
+        expect(polled.changes.map((change) => [change.position, change.id])).toEqual([[5, "e"]]);
+        expect(polled.nextPosition).toBe(5);
+        expect(await changes(capped, orders, { after: polled.nextPosition, limit: 10 })).toEqual({
+          changes: [],
+          nextPosition: 5,
+        });
+      });
+
       it("rejects a limit PostgreSQL cannot express and still returns the log for the largest one it can", async () => {
         const orders = await collection(store, "orders", { status: "string" });
 
