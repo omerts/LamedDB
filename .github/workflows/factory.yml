@@ -1,0 +1,56 @@
+name: Factory
+
+# When a new issue is opened, start a coding agent and let it open a pull request.
+# The schedule picks up an open issue that was not started.
+# Only the repository owner or a collaborator can start a run.
+# Pull requests, the labels needs-help, wontfix, invalid, duplicate, and question,
+# and an issue that already has a linked pull request are ignored.
+# No assignee and no ready label is required. This workflow does not assign,
+# label, comment, or merge. It checks out the script from the default branch.
+on:
+  issues:
+    types: [opened]
+  schedule:
+    - cron: "41 * * * *"
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: factory-${{ github.event.issue.number || 'schedule' }}
+  cancel-in-progress: false
+
+jobs:
+  start:
+    if: >-
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'issues' &&
+        github.event.action == 'opened' &&
+        github.event.issue.user.type != 'Bot' &&
+        (
+          github.event.issue.author_association == 'OWNER' ||
+          github.event.issue.author_association == 'COLLABORATOR' ||
+          github.event.issue.user.login == github.repository_owner
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch || github.ref_name }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Start the coding agent
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          FACTORY_BASE_REF: ${{ github.event.repository.default_branch || github.ref_name }}
+        run: node scripts/factory-trigger.mjs
