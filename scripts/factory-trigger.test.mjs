@@ -348,6 +348,63 @@ describe("run", () => {
     assert.equal(client.calls.filter((call) => call.url === AGENTS_URL).length, 1);
     assert.match(client.calls[0].url, /state=open/);
     assert.match(client.calls[0].url, /since=/);
+    assert.match(client.calls[0].url, /direction=desc/);
+  });
+
+  it("reaches an eligible issue past the old page cap and stops at the creation window", async () => {
+    const client = harness([
+      {
+        match: (url) => url.includes("/issues?"),
+        response: (url) => {
+          const page = Number(new URL(url).searchParams.get("page") || "1");
+
+          if (page > 7) {
+            throw new Error(`page ${page} is outside the creation window`);
+          }
+
+          if (page <= 5) {
+            return jsonResponse({
+              body: [issue({
+                number: 100 + page,
+                created_at: new Date(NOW - page * 1000).toISOString(),
+                user: { login: "stranger", type: "User" },
+                author_association: "NONE",
+              })],
+              link: `<https://api.github.com/repos/omerts/LamedDB/issues?page=${page + 1}&state=open>; rel="next"`,
+            });
+          }
+
+          if (page === 6) {
+            return jsonResponse({
+              body: [issue({ number: 42, created_at: new Date(NOW - 6 * 1000).toISOString() })],
+              link: `<https://api.github.com/repos/omerts/LamedDB/issues?page=7&state=open>; rel="next"`,
+            });
+          }
+
+          return jsonResponse({
+            body: [issue({ number: 3, created_at: new Date(NOW - LOOKBACK_MS - 1000).toISOString() })],
+            link: `<https://api.github.com/repos/omerts/LamedDB/issues?page=8&state=open>; rel="next"`,
+          });
+        },
+      },
+      { match: (url) => url.includes("/timeline"), response: () => jsonResponse({ body: [] }) },
+      {
+        match: (url) => url === AGENTS_URL,
+        response: () => jsonResponse({ status: 200, body: { agent: { id: "bc-42" } } }),
+      },
+    ]);
+    const result = await run(env({ GITHUB_EVENT_NAME: "schedule" }), {
+      now: NOW,
+      fetchImpl: client.fetch,
+      event: { repository: { default_branch: "main" } },
+    });
+    const listCalls = client.calls.filter((call) => call.url.includes("/issues?"));
+
+    assert.equal(result.status, 0);
+    assert.equal(result.decisions.find((item) => item.number === 42).action, "started");
+    assert.equal(listCalls.length, 7);
+    assert.equal(listCalls.some((call) => call.url.includes("page=8")), false);
+    assert.match(listCalls[0].url, /direction=desc/);
   });
 
   it("does not let an agent that already started consume the schedule cap", async () => {

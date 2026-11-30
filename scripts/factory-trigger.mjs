@@ -12,6 +12,7 @@ export const MAX_LAUNCHES = 3;
 export const AGENTS_URL = "https://api.cursor.com/v1/agents";
 
 const MAX_PAGES = 5;
+const SCHEDULE_MAX_PAGES = 50;
 const PROMPT_BODY_LIMIT = 20000;
 const API_VERSION = "2022-11-28";
 
@@ -387,14 +388,67 @@ async function loadCandidates(fetchImpl, env, mode, event, repository, token, no
     return { issues: [issue], truncated: false };
   }
 
-  const since = new Date(now - LOOKBACK_MS).toISOString();
-  const url = `${apiOrigin(env)}/repos/${repoPath(repository)}/issues?state=open&since=${encodeURIComponent(since)}&sort=created&direction=asc&per_page=100`;
-  const listed = await getJsonList(fetchImpl, url, githubHeaders(token), apiOrigin(env));
-  const issues = listed.items
-    .filter((issue) => issue && typeof issue === "object" && issueNumber(issue) !== null)
-    .sort((left, right) => createdAt(left) - createdAt(right));
+  return listScheduleIssues(fetchImpl, env, repository, token, now);
+}
 
-  return { issues, truncated: listed.truncated };
+async function listScheduleIssues(fetchImpl, env, repository, token, now) {
+  const since = new Date(now - LOOKBACK_MS).toISOString();
+  let url = `${apiOrigin(env)}/repos/${repoPath(repository)}/issues?state=open&since=${encodeURIComponent(since)}&sort=created&direction=desc&per_page=100`;
+  const headers = githubHeaders(token);
+  const issues = [];
+
+  for (let page = 1; page <= SCHEDULE_MAX_PAGES && url; page += 1) {
+    const response = await fetchImpl(url, { headers });
+    const body = await readJson(response);
+
+    if (!response.ok) {
+      throw new Error(`GET ${safePath(url)} -> ${response.status}`);
+    }
+
+    if (!Array.isArray(body)) {
+      throw new Error(`GET ${safePath(url)} -> invalid list`);
+    }
+
+    for (const issue of body) {
+      if (issue && typeof issue === "object" && issueNumber(issue) !== null) {
+        issues.push(issue);
+      }
+    }
+
+    const next = nextLink(response, apiOrigin(env));
+
+    if (next === null) {
+      throw new Error("pagination link was rejected");
+    }
+
+    const windowEnded = body.length === 0 || pageLeftWindow(body, now);
+
+    if (windowEnded || next === undefined) {
+      return { issues: issues.sort((left, right) => createdAt(left) - createdAt(right)), truncated: false };
+    }
+
+    if (page === SCHEDULE_MAX_PAGES) {
+      return { issues: issues.sort((left, right) => createdAt(left) - createdAt(right)), truncated: true };
+    }
+
+    url = next;
+  }
+
+  return { issues, truncated: false };
+}
+
+function pageLeftWindow(issues, now) {
+  let oldest = Number.POSITIVE_INFINITY;
+
+  for (const issue of issues) {
+    const created = createdAt(issue);
+
+    if (created < oldest) {
+      oldest = created;
+    }
+  }
+
+  return oldest < now - LOOKBACK_MS;
 }
 
 function createdAt(issue) {
