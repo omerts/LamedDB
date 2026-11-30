@@ -1,11 +1,19 @@
-import { Catalog } from "./engine/catalog.js";
-import { EngineRegistry, postgresStoreDescriptor } from "./engine/registry.js";
-import { Router } from "./engine/router.js";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 import { CollectionService } from "./collections/service.js";
+import { openProductBackend } from "./engine/product-backend.js";
 import { listen, type ListenOptions } from "./http/server.js";
 import { MemoryStore } from "./storage/memory-store.js";
-import { PostgresStore } from "./storage/postgres-store.js";
-import { apiKeysFromEnv, changeLogMaxFromEnv, databaseUrlFromEnv, idempotencyRetentionFromEnv } from "./validate.js";
+import {
+  apiKeysFromEnv,
+  changeLogMaxFromEnv,
+  dataDirFromEnv,
+  databaseUrlFromEnv,
+  engineChoiceFromEnv,
+  idempotencyRetentionFromEnv,
+  plannerSettingsFromEnv,
+} from "./validate.js";
 
 const port = readPort(process.env.PORT);
 const host = process.env.HOST ?? "127.0.0.1";
@@ -13,15 +21,10 @@ const retention = idempotencyRetentionFromEnv(process.env);
 const maxChangeLogEntries = changeLogMaxFromEnv(process.env);
 const apiKeys = apiKeysFromEnv(process.env);
 const databaseUrl = databaseUrlFromEnv(process.env);
-const backend = await openBackend(databaseUrl, retention, maxChangeLogEntries);
+const engine = engineChoiceFromEnv(process.env);
+const backend = await openBackend(engine, databaseUrl, retention, maxChangeLogEntries);
 
-const listenOptions: ListenOptions = { port, host, apiKeys };
-
-if (backend.kind === "postgres") {
-  listenOptions.service = backend.service;
-} else {
-  listenOptions.store = backend.store;
-}
+const listenOptions: ListenOptions = { port, host, apiKeys, service: backend.service };
 
 try {
   const running = await listen(listenOptions);
@@ -44,57 +47,52 @@ try {
   throw error;
 }
 
-type OpenBackend =
-  | { kind: "memory"; store: MemoryStore; close(): Promise<void> }
-  | { kind: "postgres"; service: CollectionService; close(): Promise<void> };
+interface OpenBackend {
+  service: CollectionService;
+  close(): Promise<void>;
+}
 
 async function openBackend(
+  engine: "memory" | "postgres",
   databaseUrl: string | undefined,
   retention: { idempotencyTtlMs: number; maxIdempotencyKeys: number },
   maxChangeLogEntries: number,
 ): Promise<OpenBackend> {
-  if (databaseUrl === undefined) {
+  if (engine === "memory") {
+    if (databaseUrl !== undefined) {
+      console.error("LAMEDDB_ENGINE=memory cannot be used with LAMEDDB_DATABASE_URL. Unset one of them.");
+      process.exit(1);
+    }
+
+    const store = new MemoryStore({ ...retention, maxChangeLogEntries });
+
     return {
-      kind: "memory",
-      store: new MemoryStore({ ...retention, maxChangeLogEntries }),
+      service: new CollectionService(store),
       close: async () => {},
     };
   }
 
-  let store: PostgresStore | undefined;
+  const dataDir = dataDirFromEnv(process.env) ?? join(homedir(), ".lameddb");
 
   try {
-    store = new PostgresStore({
-      connectionString: databaseUrl,
-      idempotencyTtlMs: retention.idempotencyTtlMs,
-      maxIdempotencyKeys: retention.maxIdempotencyKeys,
+    return await openProductBackend({
+      ...(databaseUrl !== undefined ? { databaseUrl } : {}),
+      dataDir,
+      retention,
       maxChangeLogEntries,
+      planner: plannerSettingsFromEnv(process.env),
     });
-    await store.migrate();
   } catch {
-    if (store !== undefined) {
-      try {
-        await store.close();
-      } catch {
-        // The startup message below is the one the operator sees.
-      }
+    if (databaseUrl === undefined) {
+      console.error("Could not open the local database.");
+    } else {
+      console.error(
+        "Could not open the database. Check LAMEDDB_DATABASE_URL and that PostgreSQL is accepting connections.",
+      );
     }
 
-    console.error(
-      "Could not open the database. Check LAMEDDB_DATABASE_URL and that PostgreSQL is accepting connections.",
-    );
     process.exit(1);
   }
-
-  const registry = new EngineRegistry();
-
-  registry.register("postgres", store, postgresStoreDescriptor());
-
-  return {
-    kind: "postgres",
-    service: new CollectionService(new Router(registry, new Catalog(registry, "postgres"))),
-    close: () => store.close(),
-  };
 }
 
 function readPort(value: string | undefined): number {

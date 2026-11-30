@@ -663,6 +663,124 @@ describe("request router", () => {
     expect(await owner.getRecord("orders", "ord_1")).toMatchObject({ id: "ord_1" });
   });
 
+  it("serves a covered list and aggregate from a ready derived representation and leaves point reads on the owner", async () => {
+    const owner = new MemoryStore();
+    const seen: string[] = [];
+    const column = {
+      async listRecords() {
+        seen.push("list");
+
+        return { records: [{ id: "from-column", version: 1, data: { status: "paid", totalCents: 10 } }], hasMore: false };
+      },
+      async aggregateRecords() {
+        seen.push("aggregate");
+
+        return { groups: [{ key: {}, revenue: "10" }] };
+      },
+    } as EngineStore;
+    const descriptor = memoryStoreDescriptor();
+
+    descriptor.kind = "column";
+    descriptor.roles = ["derived-read"];
+    descriptor.operations = ["listRecords", "aggregateRecords"];
+    descriptor.ordering = true;
+
+    const registry = new EngineRegistry();
+
+    registry.register("memory", owner, memoryStoreDescriptor());
+    registry.register("column", column, descriptor);
+
+    const catalog = new Catalog(registry, "memory");
+    const service = new CollectionService(new Router(registry, catalog), {
+      onRoute(route) {
+        seen.push(route.engineId);
+      },
+    });
+
+    await service.createCollection("orders", { fields: { status: "string", totalCents: "integer" } });
+    await service.putRecord("orders", "ord_1", { status: "paid", totalCents: 10 });
+
+    const revision = (await owner.getCollection("orders"))?.revision ?? 0;
+    const pinned = new Router(registry, catalog).resolve({
+      operation: "listRecords",
+      collection: "orders",
+      scope: "default",
+      consistency: "strong",
+    });
+
+    catalog.publish(catalog.current().generation, {
+      representations: [
+        {
+          engine: "column",
+          collection: "orders",
+          fields: ["status", "totalCents"],
+          schemaVersion: revision,
+          sourceGeneration: 1,
+          appliedPosition: "1",
+          manifestVersion: 1,
+        },
+      ],
+    });
+
+    const stale = new Router(registry, catalog).selectRead(pinned, {
+      operation: "listRecords",
+      schemaVersion: revision,
+      declaredFields: ["status", "totalCents"],
+      referencedFields: ["id"],
+      needsOrdering: false,
+      fullRecord: true,
+    });
+
+    expect(stale.engineId).toBe("memory");
+
+    seen.length = 0;
+
+    await expect(service.getRecord("orders", "ord_1")).resolves.toMatchObject({ id: "ord_1" });
+    await expect(service.listRecords("orders")).resolves.toMatchObject({ records: [{ id: "from-column" }] });
+    await expect(
+      service.aggregateRecords("orders", { aggregates: { revenue: { op: "sum", field: "totalCents" } } }),
+    ).resolves.toEqual({ groups: [{ key: {}, revenue: "10" }] });
+    expect(seen).toEqual(["memory", "memory", "list", "column", "memory", "aggregate", "column"]);
+
+    catalog.publish(catalog.current().generation, {
+      representations: [
+        {
+          engine: "column",
+          collection: "orders",
+          fields: ["status"],
+          schemaVersion: revision,
+          sourceGeneration: 1,
+          appliedPosition: "1",
+          manifestVersion: 2,
+        },
+      ],
+    });
+    seen.length = 0;
+    await expect(service.listRecords("orders")).resolves.toMatchObject({ records: [{ id: "ord_1" }] });
+    expect(seen).toEqual(["memory"]);
+
+    descriptor.ordering = false;
+    registry.register("narrow", column, descriptor);
+    catalog.publish(catalog.current().generation, {
+      representations: [
+        {
+          engine: "narrow",
+          collection: "orders",
+          fields: ["status", "totalCents"],
+          schemaVersion: revision,
+          sourceGeneration: 1,
+          appliedPosition: "1",
+          manifestVersion: 3,
+        },
+      ],
+    });
+    seen.length = 0;
+    await expect(service.listRecords("orders", { sort: "totalCents" })).resolves.toMatchObject({
+      records: [{ id: "ord_1" }],
+    });
+    expect(seen).toEqual(["memory"]);
+  });
+
   it("checks the bearer token before routing or touching storage", async () => {
     const counted = countingStore();
     const registry = new EngineRegistry();

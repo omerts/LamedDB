@@ -261,7 +261,10 @@ export function parsePostgresStoreOptions(options: unknown): PostgresStoreConfig
   };
 }
 
-/** Read `LAMEDDB_DATABASE_URL`. Unset means the in-memory store. The value is never copied into an error. */
+/**
+ * Read `LAMEDDB_DATABASE_URL`. Unset means the caller starts its own database.
+ * The value is never copied into an error.
+ */
 export function databaseUrlFromEnv(env: { LAMEDDB_DATABASE_URL?: unknown }): string | undefined {
   if (env === null || typeof env !== "object") {
     throw new LamedError("invalid_argument", "Environment must be an object.");
@@ -280,11 +283,75 @@ export function databaseUrlFromEnv(env: { LAMEDDB_DATABASE_URL?: unknown }): str
   if (raw.trim() === "") {
     throw new LamedError(
       "invalid_argument",
-      "LAMEDDB_DATABASE_URL is set but empty. Unset it to use the in-memory store, or set a PostgreSQL URL.",
+      "LAMEDDB_DATABASE_URL is set but empty. Unset it to start the local database, set LAMEDDB_ENGINE=memory for the in-memory store, or set a PostgreSQL URL.",
     );
   }
 
   return raw.trim();
+}
+
+/** `memory` keeps the in-memory store. Unset, blank, and `postgres` use PostgreSQL. */
+export function engineChoiceFromEnv(env: { LAMEDDB_ENGINE?: unknown }): "memory" | "postgres" {
+  if (env === null || typeof env !== "object") {
+    throw new LamedError("invalid_argument", "Environment must be an object.");
+  }
+
+  const raw = env.LAMEDDB_ENGINE;
+
+  if (raw === undefined || raw === "") {
+    return "postgres";
+  }
+
+  if (raw !== "memory" && raw !== "postgres") {
+    throw new LamedError("invalid_argument", 'LAMEDDB_ENGINE must be "memory" or "postgres".');
+  }
+
+  return raw;
+}
+
+/** Read `LAMEDDB_DATA_DIR`. Unset means the caller picks the default directory. */
+export function dataDirFromEnv(env: { LAMEDDB_DATA_DIR?: unknown }): string | undefined {
+  if (env === null || typeof env !== "object") {
+    throw new LamedError("invalid_argument", "Environment must be an object.");
+  }
+
+  const raw = env.LAMEDDB_DATA_DIR;
+
+  if (raw === undefined || raw === "") {
+    return undefined;
+  }
+
+  if (typeof raw !== "string" || raw.trim() === "" || raw.includes("\0")) {
+    throw new LamedError("invalid_argument", "LAMEDDB_DATA_DIR must be a non-empty path.");
+  }
+
+  return raw.trim();
+}
+
+export interface PlannerEnvSettings {
+  windowMs: number;
+  minShapeCount: number;
+  cooldownMs: number;
+  fallbackLimit: number;
+}
+
+/** Planner windows. Empty values keep the defaults. */
+export function plannerSettingsFromEnv(env: {
+  LAMEDDB_PLANNER_WINDOW_MS?: unknown;
+  LAMEDDB_PLANNER_MIN_COUNT?: unknown;
+  LAMEDDB_PLANNER_COOLDOWN_MS?: unknown;
+  LAMEDDB_PLANNER_FALLBACK_LIMIT?: unknown;
+}): PlannerEnvSettings {
+  if (env === null || typeof env !== "object") {
+    throw new LamedError("invalid_argument", "Environment must be an object.");
+  }
+
+  return {
+    windowMs: parsePositiveInteger(env.LAMEDDB_PLANNER_WINDOW_MS, "LAMEDDB_PLANNER_WINDOW_MS", 60_000),
+    minShapeCount: parsePositiveInteger(env.LAMEDDB_PLANNER_MIN_COUNT, "LAMEDDB_PLANNER_MIN_COUNT", 3),
+    cooldownMs: parsePositiveInteger(env.LAMEDDB_PLANNER_COOLDOWN_MS, "LAMEDDB_PLANNER_COOLDOWN_MS", 3_600_000),
+    fallbackLimit: parsePositiveInteger(env.LAMEDDB_PLANNER_FALLBACK_LIMIT, "LAMEDDB_PLANNER_FALLBACK_LIMIT", 3),
+  };
 }
 
 function parseSchemaName(value: unknown): string {
