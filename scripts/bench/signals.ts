@@ -16,7 +16,11 @@ interface InFlightCreate {
 const collectionDeletes = new Set<AsyncCleanup>();
 const inflightCreates = new Set<InFlightCreate>();
 const serverStops = new Set<AsyncCleanup>();
-const processGroups = new Set<number>();
+interface TrackedGroup {
+  hasExited(): boolean;
+}
+
+const processGroups = new Map<number, TrackedGroup>();
 
 const CLEANUP_TIMEOUT_MS = 5_000;
 
@@ -83,8 +87,8 @@ export function trackServerStop(stop: AsyncCleanup): () => void {
   };
 }
 
-export function trackProcessGroup(pid: number): void {
-  processGroups.add(pid);
+export function trackProcessGroup(pid: number, hasExited: () => boolean = () => false): void {
+  processGroups.set(pid, { hasExited });
 }
 
 export function untrackProcessGroup(pid: number): void {
@@ -93,7 +97,7 @@ export function untrackProcessGroup(pid: number): void {
 
 /** Groups still registered. Interrupt exit SIGKILLs these. */
 export function trackedProcessGroups(): number[] {
-  return [...processGroups];
+  return [...processGroups.keys()];
 }
 
 /**
@@ -189,18 +193,34 @@ async function waitAtMost(work: Promise<void>, ms: number): Promise<void> {
   }
 }
 
-export function killTrackedProcessGroups(signal: NodeJS.Signals): void {
-  for (const pid of processGroups) {
+/**
+ * Signal each spawned process group that is still alive.
+ * A child that has already exited is dropped and is not a kill target.
+ * The signal goes to the group (`-pid`) only. A failed group signal does not
+ * fall back to the bare pid, which may have been reused.
+ */
+export function killTrackedProcessGroups(
+  signal: NodeJS.Signals,
+  send: (pid: number, signal: NodeJS.Signals) => void = signalProcessGroup,
+): void {
+  for (const [pid, group] of [...processGroups.entries()]) {
+    if (group.hasExited()) {
+      processGroups.delete(pid);
+
+      continue;
+    }
+
     try {
-      process.kill(-pid, signal);
+      send(-pid, signal);
     } catch {
-      try {
-        process.kill(pid, signal);
-      } catch {
-        // Already gone.
-      }
+      // Do not signal the bare pid.
     }
   }
+}
+
+/** Group signal only. Callers pass a negative pid. */
+export function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  process.kill(pid, signal);
 }
 
 export function installBenchmarkSignalHandlers(): void {

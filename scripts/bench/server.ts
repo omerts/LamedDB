@@ -45,7 +45,7 @@ export async function startBenchServer(options: {
   });
 
   if (child.pid !== undefined) {
-    trackProcessGroup(child.pid);
+    trackProcessGroup(child.pid, () => childHasExited(child));
   }
   let stdout = "";
   let stderr = "";
@@ -74,7 +74,7 @@ export async function startBenchServer(options: {
     finishServerStop(
       groupPid,
       () => stopChild(child),
-      () => child.exitCode !== null || child.signalCode !== null,
+      () => childHasExited(child),
     );
   const untrackStop = trackServerStop(stop);
 
@@ -95,6 +95,7 @@ async function waitForListen(
   stdoutText: () => string,
 ): Promise<string> {
   return new Promise((resolvePromise, reject) => {
+    let closed = false;
     const timer = setTimeout(() => {
       finish(new Error("benchmark: server did not start listening"));
     }, timeoutMs);
@@ -119,16 +120,20 @@ async function waitForListen(
     };
 
     function finish(error: Error | undefined, url?: string): void {
+      if (closed) {
+        return;
+      }
+
+      closed = true;
       clearTimeout(timer);
       child.stdout?.off("data", onData);
       child.off("exit", onExit);
       child.off("error", onError);
 
       if (error !== undefined || url === undefined) {
-        // Last resort. Leave the group tracked if the process is still alive
-        // so a later exit can signal it again.
-        signalGroup(child.pid, "SIGKILL");
-        reject(error ?? new Error("benchmark: server did not start listening"));
+        void abandonFailedListen(spawnedChild(child)).then(() => {
+          reject(error ?? new Error("benchmark: server did not start listening"));
+        });
 
         return;
       }
@@ -141,6 +146,77 @@ async function waitForListen(
     child.on("error", onError);
     onData();
   });
+}
+
+export interface SpawnedChild {
+  pid: number | undefined;
+  hasExited(): boolean;
+  onExit(listener: () => void): void;
+}
+
+/**
+ * Listen failed. SIGKILL the group only while this child is still alive, wait
+ * briefly, and drop the pid once the child has exited. A child that is still
+ * alive stays tracked, and is removed when it later exits.
+ */
+export async function abandonFailedListen(
+  child: SpawnedChild,
+  options?: { waitMs?: number; signalGroup?: (pid: number, signal: NodeJS.Signals) => void },
+): Promise<void> {
+  const pid = child.pid;
+
+  if (pid === undefined) {
+    return;
+  }
+
+  const signalGroup = options?.signalGroup ?? ((target: number, signal: NodeJS.Signals) => {
+    process.kill(-target, signal);
+  });
+
+  if (!child.hasExited()) {
+    try {
+      signalGroup(pid, "SIGKILL");
+    } catch {
+      // Group signal failed. Do not signal the bare pid.
+    }
+
+    if (!child.hasExited()) {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          child.onExit(() => {
+            resolve();
+          });
+        }),
+        delay(options?.waitMs ?? 200),
+      ]);
+    }
+  }
+
+  if (child.hasExited()) {
+    untrackProcessGroup(pid);
+
+    return;
+  }
+
+  child.onExit(() => {
+    untrackProcessGroup(pid);
+  });
+}
+
+function spawnedChild(child: ChildProcess): SpawnedChild {
+  return {
+    pid: child.pid,
+    hasExited: () => childHasExited(child),
+    onExit(listener: () => void) {
+      child.once("exit", () => {
+        listener();
+      });
+    },
+  };
+}
+
+function childHasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
 /**
@@ -167,7 +243,7 @@ async function stopChild(child: ChildProcess): Promise<void> {
     return;
   }
 
-  signalGroup(child.pid, "SIGTERM");
+  signalSpawnedGroup(child, "SIGTERM");
   const exited = await Promise.race([
     once(child, "exit").then(
       () => true,
@@ -177,7 +253,7 @@ async function stopChild(child: ChildProcess): Promise<void> {
   ]);
 
   if (!exited && child.exitCode === null && child.signalCode === null) {
-    signalGroup(child.pid, "SIGKILL");
+    signalSpawnedGroup(child, "SIGKILL");
     await Promise.race([
       once(child, "exit").then(
         () => undefined,
@@ -188,19 +264,17 @@ async function stopChild(child: ChildProcess): Promise<void> {
   }
 }
 
-function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (pid === undefined) {
+function signalSpawnedGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+
+  if (pid === undefined || childHasExited(child)) {
     return;
   }
 
   try {
     process.kill(-pid, signal);
   } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // The process has already exited.
-    }
+    // The group signal failed. Do not signal the bare pid.
   }
 }
 
