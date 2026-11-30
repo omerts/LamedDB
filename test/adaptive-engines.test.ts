@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -41,7 +41,7 @@ describe("adaptive postgres and duckdb", () => {
 
     connectionString = local.connectionString;
     closeLocal = () => local.close();
-    pool = new Pool({ connectionString, max: 4, connectionTimeoutMillis: 10_000 });
+    pool = new Pool({ connectionString, max: 1, connectionTimeoutMillis: 10_000 });
     pool.on("error", () => {
       // The next query reports a dropped idle client.
     });
@@ -282,16 +282,11 @@ describe("adaptive postgres and duckdb", () => {
       const first = await fixture.db.collection("orders").aggregate(rangeAggregate());
 
       expect(first.groups).toEqual([expect.objectContaining({ revenue: "17" })]);
-      expect(fixture.lastRoute()).toBe("postgres");
-      await fixture.db.collection("orders").aggregate(rangeAggregate());
-      await fixture.db.collection("orders").aggregate(rangeAggregate());
       await fixture.planner.idle();
-
-      expect(fixture.representations()).toEqual([]);
       expect((await fixture.db.collection("orders").aggregate(rangeAggregate())).groups[0]).toMatchObject({
         revenue: "17",
       });
-      expect(fixture.lastRoute()).toBe("postgres");
+      expect(fixture.lastRoute()).toBe("duckdb");
     } finally {
       await fixture.close();
     }
@@ -310,11 +305,12 @@ describe("adaptive postgres and duckdb", () => {
       await fixture.db.collection("orders").put("ord_2", row("paid", 1, LATER));
       await fixture.db.collection("orders").put("ord_3", row("paid", 1, LATER));
       await fixture.db.collection("orders").put("ord_4", row("paid", 1, LATER));
+      await fixture.planner.idle();
 
       const result = await fixture.db.collection("orders").aggregate(rangeAggregate());
 
       expect(result.groups[0]).toMatchObject({ revenue: "13" });
-      expect(fixture.lastRoute()).toBe("postgres");
+      expect(fixture.lastRoute()).toBe("duckdb");
     } finally {
       await fixture.close();
     }
@@ -337,6 +333,59 @@ describe("adaptive postgres and duckdb", () => {
       await fixture.close();
     }
   }, 30_000);
+
+  it("rejects null projection options and builds when the path contains an apostrophe", async () => {
+    const schema = `a${randomBytes(4).toString("hex")}`;
+    const store = new PostgresStore({ connectionString, schema, pool: pool!, maxConnections: 1 });
+    const quoted = join(dataDir, "o'brien");
+
+    await store.migrate();
+
+    try {
+      await expect(DuckDbProjection.open(quoted, store, null as never)).rejects.toMatchObject({
+        code: "invalid_argument",
+      });
+
+      const projections = await DuckDbProjection.open(quoted, store, { engineId: "duckdb" });
+
+      try {
+        await store.createCollection("notes", { status: "string" });
+        const collection = await store.getCollection("notes");
+
+        if (collection === null) {
+          throw new Error("missing collection");
+        }
+
+        await store.putRecord({
+          collection: "notes",
+          id: "n1",
+          data: { status: "open" },
+          createOnly: false,
+          collectionRevision: collection.revision,
+        });
+        const built = await projections.build("notes", ["status"]);
+
+        expect(built.representation.fields).toEqual(["status"]);
+        expect(built.representation.appliedPosition).toBe("1");
+      } finally {
+        await projections.close();
+      }
+    } finally {
+      await pool?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    }
+  });
+
+  it("refuses a second process and other local users for the same data directory", async () => {
+    await expect(startLocalPostgres(join(dataDir, "pg"))).rejects.toMatchObject({
+      code: "invalid_argument",
+      message: expect.stringMatching(/Another process is using this local database directory/),
+    });
+
+    const info = await stat(join(dataDir, "pg", "sock", ".s.PGSQL.5432"));
+
+    expect(info.mode & 0o077).toBe(0);
+    expect(connectionString.startsWith("postgres://127.0.0.1:")).toBe(false);
+  });
 
   it("keeps a record across a restart of the local database without a connection URL", async () => {
     const dir = await mkdtemp(join(tmpdir(), "lamed-restart-"));

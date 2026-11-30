@@ -189,6 +189,7 @@ const POSTGRES_STORE_OPTIONS = new Set([
   "idempotencyTtlMs",
   "maxIdempotencyKeys",
   "maxChangeLogEntries",
+  "maxConnections",
 ]);
 
 const SCHEMA_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -201,6 +202,8 @@ export interface PostgresStoreConfig {
   idempotencyTtlMs: number;
   maxIdempotencyKeys: number;
   maxChangeLogEntries: number;
+  /** Connections in the pool this store opens. A caller-supplied pool keeps its own size. */
+  maxConnections: number;
 }
 
 /**
@@ -258,6 +261,7 @@ export function parsePostgresStoreOptions(options: unknown): PostgresStoreConfig
       "maxChangeLogEntries",
       LIMITS.maxChangeLogEntries,
     ),
+    maxConnections: parsePositiveInteger(options.maxConnections, "maxConnections", 10),
   };
 }
 

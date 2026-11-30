@@ -73,6 +73,7 @@ async function openBackend(
   }
 
   const dataDir = dataDirFromEnv(process.env) ?? join(homedir(), ".lameddb");
+  const planner = plannerSettingsFromEnv(process.env);
 
   try {
     return await openProductBackend({
@@ -80,11 +81,12 @@ async function openBackend(
       dataDir,
       retention,
       maxChangeLogEntries,
-      planner: plannerSettingsFromEnv(process.env),
+      planner,
     });
-  } catch {
+  } catch (error) {
     if (databaseUrl === undefined) {
       console.error("Could not open the local database.");
+      console.error(localStartupCause(error));
     } else {
       console.error(
         "Could not open the database. Check LAMEDDB_DATABASE_URL and that PostgreSQL is accepting connections.",
@@ -93,6 +95,14 @@ async function openBackend(
 
     process.exit(1);
   }
+}
+
+function localStartupCause(error: unknown): string {
+  const name = error instanceof Error ? error.name : "Error";
+  const message = error instanceof Error ? error.message : "The local database did not start.";
+  const redacted = message.replace(/postgres(?:ql)?:\/\/\S+/gi, "[redacted]");
+
+  return `${name}: ${redacted}`.slice(0, 300);
 }
 
 function readPort(value: string | undefined): number {

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { DatabaseError, escapeIdentifier, Pool } from "pg";
 import type { PoolClient, QueryResultRow } from "pg";
@@ -44,6 +44,11 @@ export interface PostgresStoreOptions {
   maxIdempotencyKeys?: number;
   /** How many committed changes one collection keeps. The oldest positions are dropped past this. */
   maxChangeLogEntries?: number;
+  /**
+   * Connections in the pool this store opens. Ignored when `pool` is set.
+   * The embedded database accepts one connection.
+   */
+  maxConnections?: number;
 }
 
 /** One consistent view of a collection, including the change-log head. */
@@ -102,6 +107,8 @@ export class PostgresStore implements Store {
 
   private readonly meta: string;
 
+  private readonly identity: string;
+
   private readonly sequenceRegclass: string;
 
   private readonly pool: Pool;
@@ -121,6 +128,9 @@ export class PostgresStore implements Store {
 
   private adaptiveLoaded = false;
 
+  /** Index names whose drop failed after the collection was already deleted. */
+  private pendingIndexDrops: string[] = [];
+
   constructor(options: PostgresStoreOptions) {
     const parsed = parsePostgresStoreOptions(options);
 
@@ -136,6 +146,7 @@ export class PostgresStore implements Store {
     this.changes = `${this.schemaSql}.changes`;
     this.adaptive = `${this.schemaSql}.adaptive_indexes`;
     this.meta = `${this.schemaSql}.meta`;
+    this.identity = `${this.schemaSql}.database_identity`;
     this.sequenceRegclass = `${this.schemaSql}.idempotency_seq`;
     this.now = parsed.now;
     this.idempotencyTtlMs = parsed.idempotencyTtlMs;
@@ -143,7 +154,7 @@ export class PostgresStore implements Store {
     this.maxChangeLogEntries = parsed.maxChangeLogEntries;
 
     if (parsed.pool === undefined) {
-      this.pool = openPool(parsed.connectionString);
+      this.pool = openPool(parsed.connectionString, parsed.maxConnections);
       this.ownsPool = true;
     } else {
       this.pool = parsed.pool as Pool;
@@ -227,9 +238,35 @@ export class PostgresStore implements Store {
       await client.query(
         `INSERT INTO ${this.meta} (id, next_revision) VALUES (1, 1) ON CONFLICT (id) DO NOTHING`,
       );
+      await client.query(
+        `CREATE TABLE IF NOT EXISTS ${this.identity} (
+          id integer PRIMARY KEY CHECK (id = 1),
+          database_id text NOT NULL
+        )`,
+      );
+      await client.query(
+        `INSERT INTO ${this.identity} (id, database_id) VALUES (1, $1) ON CONFLICT (id) DO NOTHING`,
+        [randomBytes(16).toString("hex")],
+      );
     });
 
     await this.ensureIdempotencyOrderIndex();
+    await this.dropOrphanAdaptiveIndexes();
+  }
+
+  /** Stable id of this database. Projections refuse a manifest from a different one. */
+  async databaseId(): Promise<string> {
+    const rows = await this.rowsFromPool<{ database_id: string }>(
+      `SELECT database_id FROM ${this.identity} WHERE id = 1`,
+      [],
+    );
+    const id = rows[0]?.database_id;
+
+    if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) {
+      throw new LamedError("internal", "Stored database identity is unreadable.");
+    }
+
+    return id;
   }
 
   /**
@@ -357,17 +394,25 @@ export class PostgresStore implements Store {
   }
 
   async deleteCollection(name: string): Promise<boolean> {
+    const indexNames = await this.adaptiveIndexNames(name);
     const deleted = await this.withTransaction(async (client) => {
       const removed = await client.query(`DELETE FROM ${this.collections} WHERE name = $1`, [name]);
 
       return (removed.rowCount ?? 0) > 0;
     });
 
-    if (deleted) {
-      await this.dropAdaptiveIndexes(name);
+    if (!deleted) {
+      return false;
     }
 
-    return deleted;
+    try {
+      await this.dropNamedIndexes(name, indexNames);
+    } catch {
+      this.adaptiveFields.delete(name);
+      this.pendingIndexDrops.push(...indexNames);
+    }
+
+    return true;
   }
 
   async putRecord(input: PutRecordInput): Promise<PutRecordResult> {
@@ -721,7 +766,7 @@ export class PostgresStore implements Store {
       return true;
     }
 
-    const indexName = adaptiveIndexName(name, fieldName);
+    const indexName = adaptiveIndexName(name, existing.revision, fieldName);
 
     await this.queryAutocommit(
       `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${escapeIdentifier(indexName)}
@@ -840,23 +885,101 @@ export class PostgresStore implements Store {
     this.adaptiveLoaded = true;
   }
 
-  private async dropAdaptiveIndexes(collection: string): Promise<void> {
+  private async adaptiveIndexNames(collection: string): Promise<string[]> {
+    await this.flushPendingIndexDrops();
     await this.ensureAdaptiveLoaded();
 
-    const fields = this.adaptiveFields.get(collection);
+    return [...(this.adaptiveFields.get(collection)?.values() ?? [])];
+  }
 
-    if (fields === undefined) {
-      return;
-    }
+  private async dropNamedIndexes(collection: string, indexNames: readonly string[]): Promise<void> {
+    for (const indexName of indexNames) {
+      if (!INDEX_NAME.test(indexName)) {
+        continue;
+      }
 
-    for (const indexName of fields.values()) {
       await this.queryAutocommit(
         `DROP INDEX CONCURRENTLY IF EXISTS ${this.schemaSql}.${escapeIdentifier(indexName)}`,
       );
     }
 
-    await this.rowsFromPool(`DELETE FROM ${this.adaptive} WHERE collection = $1`, [collection]);
-    this.adaptiveFields.delete(collection);
+    if (indexNames.length > 0) {
+      await this.rowsFromPool(
+        `DELETE FROM ${this.adaptive} WHERE collection = $1 AND index_name = ANY($2::text[])`,
+        [collection, indexNames],
+      );
+    }
+
+    const fields = this.adaptiveFields.get(collection);
+
+    if (fields !== undefined) {
+      for (const [field, indexName] of fields) {
+        if (indexNames.includes(indexName)) {
+          fields.delete(field);
+        }
+      }
+
+      if (fields.size === 0) {
+        this.adaptiveFields.delete(collection);
+      }
+    }
+  }
+
+  private async flushPendingIndexDrops(): Promise<void> {
+    const pending = this.pendingIndexDrops;
+
+    if (pending.length === 0) {
+      return;
+    }
+
+    this.pendingIndexDrops = [];
+
+    for (const indexName of pending) {
+      try {
+        if (INDEX_NAME.test(indexName)) {
+          await this.queryAutocommit(
+            `DROP INDEX CONCURRENTLY IF EXISTS ${this.schemaSql}.${escapeIdentifier(indexName)}`,
+          );
+        }
+
+        await this.rowsFromPool(`DELETE FROM ${this.adaptive} WHERE index_name = $1`, [indexName]);
+      } catch {
+        this.pendingIndexDrops.push(indexName);
+      }
+    }
+  }
+
+  /** Drop indexes whose collection is already gone, including after a failed cleanup. */
+  private async dropOrphanAdaptiveIndexes(): Promise<void> {
+    await this.flushPendingIndexDrops();
+
+    const rows = await this.rowsFromPool<{ index_name: string }>(
+      `SELECT a.index_name
+       FROM ${this.adaptive} AS a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${this.collections} AS c WHERE c.name = a.collection
+       )`,
+      [],
+    );
+
+    for (const row of rows) {
+      if (!INDEX_NAME.test(row.index_name)) {
+        continue;
+      }
+
+      await this.queryAutocommit(
+        `DROP INDEX CONCURRENTLY IF EXISTS ${this.schemaSql}.${escapeIdentifier(row.index_name)}`,
+      );
+    }
+
+    await this.rowsFromPool(
+      `DELETE FROM ${this.adaptive} AS a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${this.collections} AS c WHERE c.name = a.collection
+       )`,
+      [],
+    );
+    this.adaptiveLoaded = false;
   }
 
   /**
@@ -1380,8 +1503,8 @@ function parseIndexField(field: unknown): string {
   return field;
 }
 
-function adaptiveIndexName(collection: string, field: string): string {
-  const hash = createHash("sha256").update(`${collection}\0${field}`).digest("hex").slice(0, 16);
+function adaptiveIndexName(collection: string, revision: number, field: string): string {
+  const hash = createHash("sha256").update(`${collection}\0${revision}\0${field}`).digest("hex").slice(0, 16);
 
   return `lamed_auto_${hash}`;
 }
@@ -1404,11 +1527,11 @@ function parseTailBudget(value: unknown, parameter: string): number {
   return value;
 }
 
-function openPool(connectionString: string): Pool {
+function openPool(connectionString: string, max: number): Pool {
   try {
     const pool = new Pool({
       connectionString,
-      max: 10,
+      max,
       connectionTimeoutMillis: 5_000,
       application_name: "lameddb",
     });

@@ -186,7 +186,7 @@ export function duckdbReadDescriptor(): EngineDescriptor {
   return {
     kind: "duckdb",
     roles: ["derived-read"],
-    operations: ["listRecords", "aggregateRecords"],
+    operations: ["getCollection", "listRecords", "aggregateRecords"],
     fieldTypes: [...FIELD_TYPES],
     exactness: "exact",
     ordering: true,

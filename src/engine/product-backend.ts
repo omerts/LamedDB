@@ -50,6 +50,7 @@ export async function openProductBackend(options: ProductBackendOptions): Promis
       idempotencyTtlMs: options.retention.idempotencyTtlMs,
       maxIdempotencyKeys: options.retention.maxIdempotencyKeys,
       maxChangeLogEntries: options.maxChangeLogEntries,
+      ...(local !== undefined ? { maxConnections: 1 } : {}),
     });
     await store.migrate();
     projections = await DuckDbProjection.open(join(options.dataDir, "projections"), store, { engineId: READ_ID });

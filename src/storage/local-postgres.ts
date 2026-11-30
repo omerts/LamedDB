@@ -1,10 +1,14 @@
-import { createServer } from "node:net";
-import { mkdir } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rm, unlink } from "node:fs/promises";
+import { unlinkSync } from "node:fs";
+import { join } from "node:path";
 
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 
 import { LamedError } from "../errors.js";
+
+/** Linux rejects a unix socket path longer than this. */
+const MAX_SOCKET_PATH = 100;
 
 /**
  * A PostgreSQL that this process starts and owns.
@@ -16,9 +20,11 @@ export interface LocalPostgres {
 }
 
 /**
- * Start PostgreSQL in `dataDir` and listen on 127.0.0.1.
+ * Start PostgreSQL in `dataDir`.
  * The directory is created when it is missing. A second start on the same
  * directory opens the database the first start left behind.
+ * One process may hold the directory. Connections use a unix socket that
+ * only this user can open, and only one connection is accepted at a time.
  */
 export async function startLocalPostgres(dataDir: string): Promise<LocalPostgres> {
   if (typeof dataDir !== "string" || dataDir.trim() === "" || dataDir.includes("\0")) {
@@ -28,77 +34,169 @@ export async function startLocalPostgres(dataDir: string): Promise<LocalPostgres
   }
 
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await chmod(dataDir, 0o700);
 
-  let lastError: unknown;
+  const release = await acquireDirectory(join(dataDir, ".lameddb.lock"));
+  const socketDir = join(dataDir, "sock");
+  const socketPath = join(socketDir, ".s.PGSQL.5432");
 
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const port = await reserveLoopbackPort();
-    const db = await PGlite.create(dataDir);
-    const server = new PGLiteSocketServer({
+  if (socketPath.length > MAX_SOCKET_PATH) {
+    release();
+
+    throw new LamedError(
+      "invalid_argument",
+      "Local database directory path is too long for a private socket. Set LAMEDDB_DATA_DIR to a shorter path.",
+      { parameter: "dataDir" },
+    );
+  }
+
+  await mkdir(socketDir, { recursive: true, mode: 0o700 });
+  await rm(socketPath, { force: true });
+
+  let db: PGlite | undefined;
+  let server: PGLiteSocketServer | undefined;
+
+  try {
+    db = await PGlite.create(dataDir);
+    server = new PGLiteSocketServer({
       db,
-      port,
-      host: "127.0.0.1",
-      maxConnections: 20,
+      path: socketPath,
+      maxConnections: 1,
     });
-
-    try {
-      await server.start();
-
-      return {
-        connectionString: `postgres://127.0.0.1:${port}/postgres`,
-        async close() {
-          await server.stop();
-          await db.close();
-        },
-      };
-    } catch (error) {
-      lastError = error;
-
+    await server.start();
+    await chmod(socketDir, 0o700);
+    await chmod(socketPath, 0o600);
+  } catch (error) {
+    if (server !== undefined) {
       try {
         await server.stop();
       } catch {
-        // The next attempt opens the directory again.
+        // The lock release below is what the next start needs.
       }
+    }
 
+    if (db !== undefined) {
       try {
         await db.close();
       } catch {
-        // The next attempt opens the directory again.
+        // The lock release below is what the next start needs.
+      }
+    }
+
+    release();
+
+    if (error instanceof LamedError) {
+      throw error;
+    }
+
+    throw new LamedError("internal", "Could not start the local database.");
+  }
+
+  const startedDb = db;
+  const startedServer = server;
+  let released = false;
+  const onExit = (): void => {
+    if (released) {
+      return;
+    }
+
+    released = true;
+    release();
+  };
+
+  process.on("exit", onExit);
+
+  const close = async (): Promise<void> => {
+    process.off("exit", onExit);
+
+    try {
+      await startedServer.stop();
+    } finally {
+      try {
+        await startedDb.close();
+      } finally {
+        onExit();
+      }
+    }
+  };
+
+  return {
+    connectionString: `postgres://postgres@/postgres?host=${encodeURIComponent(socketDir)}&port=5432`,
+    close,
+  };
+}
+
+/**
+ * Exclusive claim on a data directory.
+ * A lock whose process is gone is taken over. A live process keeps the directory.
+ */
+async function acquireDirectory(lockPath: string): Promise<() => void> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await open(lockPath, "wx", 0o600);
+
+      await handle.writeFile(String(process.pid));
+      await handle.close();
+
+      return () => {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // A crash already removed it, or this process already closed.
+        }
+      };
+    } catch (error) {
+      if (!isAlreadyExists(error)) {
+        throw new LamedError("internal", "Could not start the local database.");
+      }
+
+      if (await lockIsLive(lockPath)) {
+        throw new LamedError(
+          "invalid_argument",
+          "Another process is using this local database directory.",
+          { parameter: "dataDir" },
+        );
+      }
+
+      try {
+        await unlink(lockPath);
+      } catch {
+        // The next attempt creates the lock, or reports that it is still held.
       }
     }
   }
 
-  if (lastError instanceof Error && lastError.message.includes(dataDir)) {
-    throw new LamedError("internal", "Could not start the local database.");
-  }
-
-  throw new LamedError("internal", "Could not start the local database.");
+  throw new LamedError("invalid_argument", "Another process is using this local database directory.", {
+    parameter: "dataDir",
+  });
 }
 
-function reserveLoopbackPort(): Promise<number> {
-  const probe = createServer();
+async function lockIsLive(lockPath: string): Promise<boolean> {
+  let text: string;
 
-  return new Promise((resolve, reject) => {
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const address = probe.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
+  try {
+    text = await readFile(lockPath, "utf8");
+  } catch {
+    return false;
+  }
 
-      probe.close((error) => {
-        if (error !== undefined) {
-          reject(error);
+  const pid = Number(text.trim());
 
-          return;
-        }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
 
-        if (port === 0) {
-          reject(new LamedError("internal", "Could not start the local database."));
+  try {
+    process.kill(pid, 0);
 
-          return;
-        }
+    return true;
+  } catch (error) {
+    const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
 
-        resolve(port);
-      });
-    });
-  });
+    return code === "EPERM";
+  }
+}
+
+function isAlreadyExists(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST";
 }

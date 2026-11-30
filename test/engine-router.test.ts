@@ -667,6 +667,9 @@ describe("request router", () => {
     const owner = new MemoryStore();
     const seen: string[] = [];
     const column = {
+      async getCollection(name: string) {
+        return owner.getCollection(name);
+      },
       async listRecords() {
         seen.push("list");
 
@@ -682,7 +685,7 @@ describe("request router", () => {
 
     descriptor.kind = "column";
     descriptor.roles = ["derived-read"];
-    descriptor.operations = ["listRecords", "aggregateRecords"];
+    descriptor.operations = ["getCollection", "listRecords", "aggregateRecords"];
     descriptor.ordering = true;
 
     const registry = new EngineRegistry();
@@ -740,7 +743,7 @@ describe("request router", () => {
     await expect(
       service.aggregateRecords("orders", { aggregates: { revenue: { op: "sum", field: "totalCents" } } }),
     ).resolves.toEqual({ groups: [{ key: {}, revenue: "10" }] });
-    expect(seen).toEqual(["memory", "memory", "list", "column", "memory", "aggregate", "column"]);
+    expect(seen).toEqual(["memory", "column", "list", "column", "aggregate"]);
 
     catalog.publish(catalog.current().generation, {
       representations: [

@@ -30,6 +30,7 @@ export interface ProjectionControl {
   build(collection: string, fields: readonly string[]): Promise<{ representation: ReadRepresentation; previousVersion?: number }>;
   restore(collection: string, version: number | undefined): Promise<void>;
   retire(collection: string): Promise<void>;
+  dropSuperseded?(collection: string, keepVersion: number): Promise<void>;
 }
 
 export interface PlannerOptions {
@@ -63,9 +64,14 @@ interface WindowState {
 }
 
 interface CollectionPlan {
+  born: number;
   open?: WindowState;
   closed: WindowState[];
   lastChangeAt?: number;
+  /** Fallbacks since the last successful projection build. Not cleared when a window rolls. */
+  fallbacks: number;
+  writesSinceBuild: number;
+  lastRefreshWindow?: number;
 }
 
 /**
@@ -94,7 +100,9 @@ export class AdaptivePlanner {
 
   private readonly collections = new Map<string, CollectionPlan>();
 
-  private readonly pendingDeletes = new Set<string>();
+  private readonly pendingDeletes = new Map<string, number>();
+
+  private sequence = 0;
 
   private chain: Promise<void> = Promise.resolve();
 
@@ -126,9 +134,24 @@ export class AdaptivePlanner {
     }
   }
 
-  /** Run a decision now. Tests use this after moving the injected clock. */
+  /** Run a decision now, on the same chain shutdown waits for. */
   async decide(): Promise<void> {
-    await this.evaluate();
+    if (this.stopped) {
+      return;
+    }
+
+    const run = this.chain.then(async () => {
+      if (this.stopped) {
+        return;
+      }
+
+      await this.evaluate();
+    });
+
+    this.chain = run.catch((error: unknown) => {
+      this.lastFailure = error;
+    });
+    await run;
   }
 
   /** Resolves when scheduled decisions have finished. */
@@ -143,17 +166,24 @@ export class AdaptivePlanner {
 
   private record(event: UsageEvent): void {
     if (event.kind === "deleteCollection") {
-      this.pendingDeletes.add(event.collection);
+      this.pendingDeletes.set(event.collection, ++this.sequence);
 
       return;
     }
 
     if (event.kind === "write") {
+      const existing = this.collections.get(event.collection);
+      const deletedAt = this.pendingDeletes.get(event.collection);
+
+      if (existing !== undefined && (deletedAt === undefined || existing.born > deletedAt)) {
+        existing.writesSinceBuild += 1;
+      }
+
       return;
     }
 
     const now = this.readNow();
-    const state = this.planFor(event.collection);
+    const state = this.freshPlan(event.collection);
 
     this.roll(state, now);
 
@@ -164,6 +194,7 @@ export class AdaptivePlanner {
     }
 
     if (event.kind === "fallback") {
+      state.fallbacks += 1;
       open.fallbacks += 1;
 
       return;
@@ -200,14 +231,24 @@ export class AdaptivePlanner {
     }
 
     const now = this.readNow();
-    const names = new Set<string>([...this.collections.keys(), ...this.pendingDeletes]);
+    const names = new Set<string>([...this.collections.keys(), ...this.pendingDeletes.keys()]);
 
     for (const collection of names) {
-      if (this.pendingDeletes.delete(collection)) {
-        this.collections.delete(collection);
+      const deletedAt = this.pendingDeletes.get(collection);
+
+      if (deletedAt !== undefined) {
+        this.pendingDeletes.delete(collection);
+        const state = this.collections.get(collection);
+
+        if (state === undefined || state.born <= deletedAt) {
+          this.collections.delete(collection);
+        }
+
         await this.removeRoute(collection);
 
-        continue;
+        if (this.collections.get(collection) === undefined) {
+          continue;
+        }
       }
 
       const state = this.collections.get(collection);
@@ -222,10 +263,29 @@ export class AdaptivePlanner {
   }
 
   private async consider(collection: string, state: CollectionPlan, now: number): Promise<void> {
-    if ((state.open?.fallbacks ?? 0) >= this.fallbackLimit) {
+    if (state.fallbacks >= this.fallbackLimit) {
       await this.removeRoute(collection);
+      state.fallbacks = 0;
+      state.writesSinceBuild = 0;
       state.open = emptyWindow(now);
       state.closed = [];
+
+      return;
+    }
+
+    const current = this.currentRepresentation(collection);
+    const windowStart = state.open?.start;
+
+    if (current !== undefined && this.readEngineId !== undefined && (state.fallbacks > 0 || (state.writesSinceBuild > 0 && state.lastRefreshWindow !== windowStart))) {
+      await this.activate(collection, [...current.fields]);
+      state.fallbacks = 0;
+      state.writesSinceBuild = 0;
+
+      if (windowStart !== undefined) {
+        state.lastRefreshWindow = windowStart;
+      }
+
+      state.lastChangeAt = now;
 
       return;
     }
@@ -258,8 +318,6 @@ export class AdaptivePlanner {
       if (fields === undefined) {
         return;
       }
-
-      const current = this.currentRepresentation(collection);
 
       if (current === undefined || !sameFields(current.fields, fields)) {
         await this.activate(collection, fields);
@@ -318,6 +376,10 @@ export class AdaptivePlanner {
       await this.projections.restore(collection, built.previousVersion);
 
       throw error;
+    }
+
+    if (built.representation.manifestVersion !== undefined) {
+      await this.projections.dropSuperseded?.(collection, built.representation.manifestVersion);
     }
   }
 
@@ -389,14 +451,15 @@ export class AdaptivePlanner {
     return shapes;
   }
 
-  private planFor(collection: string): CollectionPlan {
+  private freshPlan(collection: string): CollectionPlan {
+    const deletedAt = this.pendingDeletes.get(collection);
     const existing = this.collections.get(collection);
 
-    if (existing !== undefined) {
+    if (existing !== undefined && (deletedAt === undefined || existing.born > deletedAt)) {
       return existing;
     }
 
-    const created: CollectionPlan = { closed: [] };
+    const created: CollectionPlan = { born: ++this.sequence, closed: [], fallbacks: 0, writesSinceBuild: 0 };
 
     this.collections.set(collection, created);
 

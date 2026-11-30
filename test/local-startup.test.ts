@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { dataDirFromEnv, plannerSettingsFromEnv } from "../src/validate.js";
+
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const tsx = fileURLToPath(new URL("../node_modules/tsx/dist/cli.mjs", import.meta.url));
 const SECRET_URL = "postgres://lamed:s3cret-password@127.0.0.1:1/lamed";
@@ -80,6 +82,25 @@ describe("startup without a database URL", () => {
     expect(mixed.stderr).toContain("cannot be used with LAMEDDB_DATABASE_URL");
     expect(mixed.stderr).not.toContain("s3cret-password");
     expect(mixed.stdout).not.toContain("LamedDB listening");
+  });
+
+  it("rejects a bad planner setting and a blank data directory before listening", async () => {
+    const dataDir = join(tmpdir(), `lamed-invalid-${Date.now()}`);
+    const window = await runCli({ ...cliEnv(dataDir), LAMEDDB_PLANNER_WINDOW_MS: "0" });
+    const count = await runCli({ ...cliEnv(dataDir), LAMEDDB_PLANNER_MIN_COUNT: "abc" });
+    const cooldown = await runCli({ ...cliEnv(dataDir), LAMEDDB_PLANNER_COOLDOWN_MS: "0" });
+    const blank = await runCli({ ...cliEnv(dataDir), LAMEDDB_DATA_DIR: "   " });
+
+    expect(window.code).not.toBe(0);
+    expect(window.stderr).toContain("LAMEDDB_PLANNER_WINDOW_MS");
+    expect(window.stdout).not.toContain("LamedDB listening");
+    expect(count.stderr).toContain("LAMEDDB_PLANNER_MIN_COUNT");
+    expect(cooldown.stderr).toContain("LAMEDDB_PLANNER_COOLDOWN_MS");
+    expect(blank.code).not.toBe(0);
+    expect(blank.stderr).toContain("LAMEDDB_DATA_DIR");
+    await expect(stat(dataDir)).rejects.toThrow();
+    expect(() => dataDirFromEnv({ LAMEDDB_DATA_DIR: "ok\0no" })).toThrow(/LAMEDDB_DATA_DIR/);
+    expect(() => plannerSettingsFromEnv({ LAMEDDB_PLANNER_WINDOW_MS: "0" })).toThrow(/LAMEDDB_PLANNER_WINDOW_MS/);
   });
 });
 
