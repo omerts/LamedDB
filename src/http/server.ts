@@ -198,28 +198,7 @@ async function route(
   const collectionMatch = COLLECTION_PATH.exec(path);
 
   if (collectionMatch) {
-    rejectUnexpectedQuery(url);
-    rejectIfMatch(req);
-    rejectIdempotencyKey(req);
-    rejectIfNoneMatch(req, "If-None-Match is not supported yet.");
-
-    if (method !== "DELETE") {
-      return methodNotAllowed(["DELETE"]);
-    }
-
-    const segment = collectionMatch[1];
-
-    if (segment === undefined) {
-      throw new LamedError("not_found", `No route for ${method} ${path}.`);
-    }
-
-    await rejectUnexpectedBody(req, "Delete");
-    await service.deleteCollection(decodePathSegment(segment));
-
-    return {
-      status: 204,
-      body: undefined,
-    };
+    return collectionResource(req, url, service, collectionMatch[1]);
   }
 
   const listMatch = LIST_PATH.exec(path);
@@ -323,6 +302,62 @@ async function route(
   rejectUnexpectedQuery(url);
 
   return methodNotAllowed(["GET", "PUT", "DELETE"]);
+}
+
+/**
+ * `GET /v1/collections/{name}` returns the create payload.
+ * `DELETE` removes that collection. Any other method is `405` with `Allow: GET, DELETE`.
+ */
+async function collectionResource(
+  req: IncomingMessage,
+  url: URL,
+  service: CollectionService,
+  segment: string | undefined,
+): Promise<HttpResult> {
+  const method = req.method ?? "GET";
+
+  if (method === "GET") {
+    rejectUnexpectedQuery(url);
+    rejectIfMatch(req);
+    rejectIdempotencyKey(req);
+    rejectIfNoneMatch(req, "If-None-Match is not supported on this request.");
+
+    await rejectUnexpectedBody(req, "GET");
+
+    if (segment === undefined) {
+      throw new LamedError("not_found", `No route for GET ${url.pathname}.`);
+    }
+
+    const collection = await service.getCollection(decodePathSegment(segment));
+
+    return { status: 200, body: collection };
+  }
+
+  if (method === "DELETE") {
+    rejectUnexpectedQuery(url);
+    rejectIfMatch(req);
+    rejectIdempotencyKey(req);
+    rejectIfNoneMatch(req, "If-None-Match is not supported yet.");
+
+    if (segment === undefined) {
+      throw new LamedError("not_found", `No route for DELETE ${url.pathname}.`);
+    }
+
+    await rejectUnexpectedBody(req, "Delete");
+    await service.deleteCollection(decodePathSegment(segment));
+
+    return {
+      status: 204,
+      body: undefined,
+    };
+  }
+
+  rejectUnexpectedQuery(url);
+  rejectIfMatch(req);
+  rejectIdempotencyKey(req);
+  rejectIfNoneMatch(req, "If-None-Match is not supported yet.");
+
+  return methodNotAllowed(["GET", "DELETE"]);
 }
 
 /**

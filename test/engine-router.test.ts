@@ -93,7 +93,7 @@ async function runUseCase(service: CollectionService, operation: EngineOperation
     case "createCollection":
       return service.createCollection("orders", { fields: { status: "string" } });
     case "getCollection":
-      return undefined;
+      return service.getCollection("orders");
     case "deleteCollection":
       return service.deleteCollection("orders");
     case "putRecord":
@@ -172,6 +172,7 @@ async function collectionScript(
       fields: { status: "string", totalCents: "integer" },
     }),
   );
+  steps.push(await call(baseUrl, "GET", root));
   steps.push(await call(baseUrl, "PUT", record, document, { "idempotency-key": `${name}-a` }));
 
   if (afterPut !== undefined) {
@@ -256,22 +257,20 @@ describe("request router", () => {
         }),
       );
 
-      if (operation !== "getCollection") {
-        await expect(
-          runUseCase(
-            new CollectionService(router, {
-              onRoute() {
-                routed = true;
-              },
-            }),
-            operation,
-          ),
-        ).rejects.toMatchObject({
-          code: "internal",
-          status: 500,
-          message: `No qualified route for operation "${operation}".`,
-        });
-      }
+      await expect(
+        runUseCase(
+          new CollectionService(router, {
+            onRoute() {
+              routed = true;
+            },
+          }),
+          operation,
+        ),
+      ).rejects.toMatchObject({
+        code: "internal",
+        status: 500,
+        message: `No qualified route for operation "${operation}".`,
+      });
 
       expect(counted.calls()).toBe(0);
       expect(routed).toBe(false);
@@ -514,12 +513,25 @@ describe("request router", () => {
 
     await service.createCollection("orders", { fields: { status: "string" } });
     await service.createCollection("tickets", { fields: { status: "string" } });
+    await expect(service.getCollection("orders")).resolves.toEqual({
+      name: "orders",
+      fields: { status: "string" },
+    });
+    await expect(service.getCollection("tickets")).resolves.toEqual({
+      name: "tickets",
+      fields: { status: "string" },
+    });
     await service.putRecord("orders", "ord_1", { status: "paid" });
     await service.putRecord("tickets", "tic_1", { status: "open" });
     await service.getRecord("orders", "ord_1");
     await service.listRecords("tickets");
     await service.deleteRecord("orders", "ord_1");
     await service.deleteCollection("tickets");
+    await expect(service.getCollection("missing")).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+      message: 'Collection "missing" does not exist.',
+    });
     await expect(service.getRecord("missing", "a")).rejects.toMatchObject({ code: "not_found" });
 
     expect(seen).toEqual([
@@ -531,6 +543,9 @@ describe("request router", () => {
       { engineId: "tickets-db", generation: 2, epoch: 2 },
       { engineId: "orders-db", generation: 2, epoch: 1 },
       { engineId: "tickets-db", generation: 2, epoch: 2 },
+      { engineId: "orders-db", generation: 2, epoch: 1 },
+      { engineId: "tickets-db", generation: 2, epoch: 2 },
+      { engineId: "orders-db", generation: 2, epoch: 1 },
       { engineId: "orders-db", generation: 2, epoch: 1 },
     ]);
   });
@@ -573,11 +588,15 @@ describe("request router", () => {
 
       expect(ordersFromMulti).toEqual(ordersFromSingle);
       expect(ticketsFromMulti).toEqual(ticketsFromSingle);
-      expect(ordersFromMulti.map((step) => step.status)).toEqual([201, 201, 201, 200, 200, 200, 200, 204, 204]);
-      expect(seen.filter((engineId) => engineId === "orders-db")).toHaveLength(9);
-      expect(seen.filter((engineId) => engineId === "tickets-db")).toHaveLength(9);
-      expect(seen.slice(0, 9).every((engineId) => engineId === "orders-db")).toBe(true);
-      expect(seen.slice(9).every((engineId) => engineId === "tickets-db")).toBe(true);
+      expect(ordersFromMulti.map((step) => step.status)).toEqual([201, 200, 201, 201, 200, 200, 200, 200, 204, 204]);
+      expect(ordersFromMulti[1]?.body).toEqual({
+        name: "orders",
+        fields: { status: "string", totalCents: "integer" },
+      });
+      expect(seen.filter((engineId) => engineId === "orders-db")).toHaveLength(10);
+      expect(seen.filter((engineId) => engineId === "tickets-db")).toHaveLength(10);
+      expect(seen.slice(0, 10).every((engineId) => engineId === "orders-db")).toBe(true);
+      expect(seen.slice(10).every((engineId) => engineId === "tickets-db")).toBe(true);
     } finally {
       await multi.server.close();
       await ordersOnly.server.close();
