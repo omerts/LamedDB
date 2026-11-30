@@ -231,6 +231,38 @@ An aggregate name is a letter or underscore, then letters, digits, or underscore
 
 The `Synthetic check` workflow runs it every six hours against an ephemeral nonproduction staging instance (the built server on the runner, with PostgreSQL). Run it by hand from the Actions tab with `expect_status` set to a value such as `refunded` to test the failure alert.
 
+## Benchmark
+
+`npm run bench` measures the live HTTP API and compares the in-memory store through the router with PostgreSQL through the router. It is a local tool. It is not part of `npm test`, and it does not start a scheduled job.
+
+The benchmarker starts the server itself, once per layout, with the same workload, offered load, record shape, warmup, duration, concurrency, and seed. The record shape is `{ status: string, totalCents: integer, createdAt: timestamp }`. Layouts run one after the other. The memory server is started without `LAMEDDB_DATABASE_URL`. The PostgreSQL server is started only when that URL is set. Without it, PostgreSQL is skipped with a message and the memory numbers are not reported as a PostgreSQL result.
+
+```bash
+docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
+LAMEDDB_DATABASE_URL=postgres://lamed:lamed@127.0.0.1:5432/lamed npm run bench
+```
+
+Leave `LAMEDDB_DATABASE_URL` unset to measure memory only. A loopback or `localhost` URL is reported as local/docker, not a managed instance. Any other host is reported as remote or managed. The URL is never printed and is never written into the report or an error.
+
+Workloads, each in its own throwaway collection (deleted even when the workload fails):
+
+| Workload | What it does |
+| --- | --- |
+| `point-put-get` | puts and gets |
+| `replace-if-match` | each client replaces its own record with `If-Match` |
+| `list` | filtered list pages and full paged walks |
+| `aggregate` | `count`, `sum`, `min`, and `max` over `status=paid` |
+| `change-log` | one writer and one reader. The reader polls `after=nextPosition` while puts continue, including after the retained log is full. The writer pauses when more than half the retention window is still unread, so a cursor that stays caught up does not expire |
+| `mixed-1`, `mixed-4`, `mixed-8` | reads and writes at those concurrencies |
+
+During the mixed workloads the run checks the existing guarantees: a committed put or delete is visible, a stale `If-Match` changes nothing, an idempotent replay does not write again, a change-log walk does not repeat or skip a committed entry, and a list walk does not return a stable matching record twice. A broken guarantee fails the process and is named in the report. A faster layout that breaks one is a failure, not a win.
+
+The human summary and `lameddb-bench.json` both include, per layout and workload, successful ops/s, latency p50/p95/p99, and error counts by HTTP status and error code. When the benchmarker starts the server it also records that process's CPU time and RSS. The summary says, for each workload, whether PostgreSQL was better, worse, or within noise of memory on successful ops/s. The noise band is `LAMEDDB_BENCH_NOISE` (default `0.1`, inclusive). The call uses only that run's numbers.
+
+Servers started by the benchmarker use `LAMEDDB_BENCH_CHANGE_LOG_MAX` (default `1024`) as `LAMEDDB_CHANGE_LOG_MAX`, so the change-log workload can fill the log. Re-run with the same seed, duration, warmup, concurrency, mix, list size, and change-log cap to compare reports. Defaults: duration `1000` ms, warmup `200` ms, concurrency `4`, mix `1,4,8`, seed `1`, list records `80`.
+
+To target a server that is already running, set both `LAMEDDB_URL` and `LAMEDDB_API_KEY`, and set `LAMEDDB_BENCH_LAYOUT` to `memory` or `postgres`. That is the same pair the synthetic check uses. If one of `LAMEDDB_URL` or `LAMEDDB_API_KEY` is set without the other, the process exits with a message and does not print the value. Point the layout at the store that server actually uses. For a full log, start that server with `LAMEDDB_CHANGE_LOG_MAX` equal to `LAMEDDB_BENCH_CHANGE_LOG_MAX`. Exit `0` means the layouts that ran passed the correctness checks. Exit `1` means a check failed or a layout did not run cleanly. Exit `2` means the configuration was rejected.
+
 ## MCP tool
 
 `lameddb-mcp` is a stdio [MCP](https://modelcontextprotocol.io) server with one read-only tool, `query_records`. It wraps `GET /v1/collections/{name}/records`, so an agent can page through records with filters and sort.

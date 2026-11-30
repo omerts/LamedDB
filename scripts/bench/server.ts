@@ -1,0 +1,174 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { redactSecrets } from "./config.js";
+import { serverProcessPid } from "./proc.js";
+
+const LISTEN = /LamedDB listening on (http:\/\/\S+)/;
+
+export function repoRoot(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+}
+
+export interface StartedServer {
+  url: string;
+  pid: number;
+  stop(): Promise<void>;
+}
+
+/**
+ * Start `src/cli.ts` the same way `npm run dev` does.
+ * The listening URL is returned to the caller and is not logged here.
+ */
+export async function startBenchServer(options: {
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  secrets: readonly (string | undefined)[];
+}): Promise<StartedServer> {
+  const root = repoRoot();
+  const tsx = resolve(root, "node_modules/tsx/dist/cli.mjs");
+
+  if (!existsSync(tsx)) {
+    throw new Error("benchmark: tsx is not installed. Run npm install.");
+  }
+
+  const child = spawn(process.execPath, [tsx, "src/cli.ts"], {
+    cwd: root,
+    env: options.env,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    if (stdout.length < 16_384) {
+      stdout += chunk;
+    }
+  });
+  child.stderr?.on("data", (chunk: string) => {
+    if (stderr.length < 16_384) {
+      stderr += chunk;
+    }
+  });
+
+  const url = await waitForListen(child, options.timeoutMs, () => redactSecrets(stderr, options.secrets).slice(0, 500), () => stdout);
+
+  if (child.pid === undefined) {
+    signalGroup(child.pid, "SIGKILL");
+
+    throw new Error("benchmark: server process did not start");
+  }
+
+  return {
+    url,
+    pid: serverProcessPid(child.pid),
+    stop: () => stopChild(child),
+  };
+}
+
+async function waitForListen(
+  child: ChildProcess,
+  timeoutMs: number,
+  stderrText: () => string,
+  stdoutText: () => string,
+): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const timer = setTimeout(() => {
+      finish(new Error("benchmark: server did not start listening"));
+    }, timeoutMs);
+
+    const onData = (): void => {
+      const match = LISTEN.exec(stdoutText());
+
+      if (match?.[1] !== undefined) {
+        finish(undefined, match[1]);
+      }
+    };
+
+    const onExit = (): void => {
+      const detail = stderrText().trim();
+      const message = detail === "" ? "benchmark: server exited before listening" : `benchmark: server exited before listening. ${detail}`;
+
+      finish(new Error(message));
+    };
+
+    const onError = (): void => {
+      finish(new Error("benchmark: server process failed to start"));
+    };
+
+    function finish(error: Error | undefined, url?: string): void {
+      clearTimeout(timer);
+      child.stdout?.off("data", onData);
+      child.off("exit", onExit);
+      child.off("error", onError);
+
+      if (error !== undefined || url === undefined) {
+      signalGroup(child.pid, "SIGTERM");
+      reject(error ?? new Error("benchmark: server did not start listening"));
+
+        return;
+      }
+
+      resolvePromise(url);
+    }
+
+    child.stdout?.on("data", onData);
+    child.on("exit", onExit);
+    child.on("error", onError);
+    onData();
+  });
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+
+  signalGroup(child.pid, "SIGTERM");
+  const exited = await Promise.race([
+    once(child, "exit").then(
+      () => true,
+      () => true,
+    ),
+    delay(5_000).then(() => false),
+  ]);
+
+  if (!exited && child.exitCode === null && child.signalCode === null) {
+    signalGroup(child.pid, "SIGKILL");
+    await Promise.race([
+      once(child, "exit").then(
+        () => undefined,
+        () => undefined,
+      ),
+      delay(2_000),
+    ]);
+  }
+}
+
+function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) {
+    return;
+  }
+
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // The process has already exited.
+    }
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => {
+    setTimeout(resolvePromise, ms);
+  });
+}
