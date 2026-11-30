@@ -111,3 +111,26 @@ export interface AggregateGroup {
 export interface AggregateResult {
   groups: AggregateGroup[];
 }
+
+export interface ChangeOptions {
+  /** Opaque `nextPosition` from a previous page. Omit to read the retained log from its oldest entry. */
+  after?: string;
+  /** 1 to 100. Default 50. */
+  limit?: number;
+}
+
+/** One committed put or delete. `position` is opaque. The document is not included. */
+export interface ChangeEntry {
+  position: string;
+  type: "put" | "delete";
+  id: string;
+  version: number;
+  /** Store clock in milliseconds at commit. */
+  time: number;
+}
+
+export interface ChangeResult {
+  changes: ChangeEntry[];
+  /** Pass back as `after` to read strictly newer entries. */
+  nextPosition: string;
+}

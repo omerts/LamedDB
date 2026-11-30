@@ -22,6 +22,8 @@ import type {
   AggregateRecordsResult,
   CollectionState,
   DeleteRecordOptions,
+  ListChangesInput,
+  ListChangesResult,
   ListRecordsInput,
   ListRecordsResult,
   PutRecordInput,
@@ -108,6 +110,12 @@ export class RoutedStore implements Store {
     return store.aggregateRecords(input);
   }
 
+  listChanges(input: ListChangesInput): Promise<ListChangesResult> {
+    const store = this.storeFor("listChanges", input.collection);
+
+    return store.listChanges(input);
+  }
+
   private storeFor(operation: EngineOperation, collection: string): Store {
     const route = this.router.resolve({
       operation,
@@ -139,6 +147,7 @@ const COLLECTION_BEFORE_RECORD = new Set<EngineOperation>([
   "getRecord",
   "deleteRecord",
   "listRecords",
+  "listChanges",
 ]);
 
 /**

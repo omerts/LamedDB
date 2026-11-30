@@ -90,5 +90,9 @@ function postgresOptions(
     parsed.maxIdempotencyKeys = options.maxIdempotencyKeys;
   }
 
+  if (options !== undefined && options.maxChangeLogEntries !== undefined) {
+    parsed.maxChangeLogEntries = options.maxChangeLogEntries;
+  }
+
   return parsed;
 }

@@ -59,6 +59,9 @@ export type {
   ListOptions,
   ListResult,
   AliasMap,
+  ChangeEntry,
+  ChangeOptions,
+  ChangeResult,
   PutOptions,
   RecordEnvelope,
 } from "./types.js";

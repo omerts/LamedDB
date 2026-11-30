@@ -127,7 +127,7 @@ describe("RoutedStore record routes", () => {
     });
     const descriptor = memoryStoreDescriptor();
 
-    descriptor.operations = ["putRecord", "getRecord", "deleteRecord", "listRecords"];
+    descriptor.operations = ["putRecord", "getRecord", "deleteRecord", "listRecords", "listChanges"];
 
     const routed = routedStoreFor(tracking, descriptor, "partial");
     const record = {
@@ -149,6 +149,13 @@ describe("RoutedStore record routes", () => {
         collectionRevision: 1,
         filters: [],
         sort: { field: "id", direction: "asc" },
+        limit: 1,
+      }),
+    ).toThrow(expect.objectContaining({ code: "internal" }));
+    expect(() =>
+      routed.listChanges({
+        collection: "orders",
+        collectionRevision: 1,
         limit: 1,
       }),
     ).toThrow(expect.objectContaining({ code: "internal" }));

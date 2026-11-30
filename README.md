@@ -51,7 +51,7 @@ docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_U
 LAMEDDB_API_KEYS=dev-key LAMEDDB_DATABASE_URL=postgres://lamed:lamed@127.0.0.1:5432/lamed npm run dev
 ```
 
-`IDEMPOTENCY_TTL_MS` and `IDEMPOTENCY_MAX_KEYS` apply to this store as well. A wrong or unreachable URL stops the process before it listens, with a message that does not contain the URL.
+`IDEMPOTENCY_TTL_MS`, `IDEMPOTENCY_MAX_KEYS`, and `LAMEDDB_CHANGE_LOG_MAX` apply to this store as well. The change log is stored with the collection and survives a restart. A wrong or unreachable URL stops the process before it listens, with a message that does not contain the URL.
 
 ## API
 
@@ -63,7 +63,7 @@ Declared field types are `string`, `integer` (a JSON safe integer), and `timesta
 
 `idempotencyKey` is sent as `Idempotency-Key` (1–255 printable ASCII characters, with no leading or trailing whitespace). The same put — same collection, id, document, and options, including `ifVersion` — returns the original status and body and does not write again. A different put that reuses the key returns `409` `idempotency_conflict` and does not write. A failed put (`4xx`) is not remembered, so a corrected retry can use the same key. Keys are scoped to one collection. A later record delete does not clear the key: the retry still returns the original put and does not recreate the record. `If-Match` and `Idempotency-Key` can be sent on the same put. Collection create, collection delete, record get, and record delete reject the idempotency header.
 
-A stored key expires after 24 hours. Set `IDEMPOTENCY_TTL_MS` to a positive number of milliseconds to change that. Each collection keeps at most 10000 keys. Set `IDEMPOTENCY_MAX_KEYS` to change the cap. When a successful put would go past the cap, the oldest stored key is dropped. Replaying a key does not make it newer, and it does not extend the TTL. An expired or dropped key is a new request: it is processed again, including when the body differs. A replay before expiry still returns the original response. On PostgreSQL, that window survives a process restart: the replay still returns the original response and does not write again. Deleting the collection drops its keys, its records, and its version counters. Recreating the collection starts versions at 1, and a key from the deleted collection is new.
+A stored key expires after 24 hours. Set `IDEMPOTENCY_TTL_MS` to a positive number of milliseconds to change that. Each collection keeps at most 10000 keys. Set `IDEMPOTENCY_MAX_KEYS` to change the cap. When a successful put would go past the cap, the oldest stored key is dropped. Replaying a key does not make it newer, and it does not extend the TTL. An expired or dropped key is a new request: it is processed again, including when the body differs. A replay before expiry still returns the original response. On PostgreSQL, that window survives a process restart: the replay still returns the original response and does not write again. Deleting the collection drops its keys, its records, its version counters, and its change log. Recreating the collection starts versions at 1, and a key from the deleted collection is new. A change position from the deleted collection is rejected.
 
 ```ts
 import { LamedDB } from "lameddb";
@@ -131,14 +131,15 @@ curl -sS -D - -o /dev/null -X DELETE http://127.0.0.1:8080/v1/collections/orders
 | SDK | HTTP | Result |
 | --- | --- | --- |
 | `admin.createCollection(name, spec?)` | `POST /v1/collections` | `201` and `{ name, fields, aliases? }`. `spec` is `{ fields?, aliases? }` |
-| `admin.deleteCollection(name)` | `DELETE /v1/collections/{name}` | `204` with no body, or `404`. Drops the collection's records and idempotency keys |
-| `collection.put(id, data, options?)` | `PUT /v1/collections/{name}/records/{id}` | `201` on create, `200` on replace, body `{ id, version, data }`, `ETag: "<version>"`. `ifVersion` is `If-Match`. A miss is `412` |
+| `admin.deleteCollection(name)` | `DELETE /v1/collections/{name}` | `204` with no body, or `404`. Drops the collection's records, idempotency keys, and change log |
+| `collection.put(id, data, options?)` | `PUT /v1/collections/{name}/records/{id}` | `201` on create, `200` on replace, body `{ id, version, data }`, `ETag: "<version>"`. `ifVersion` is `If-Match`. A miss is `412`. A committed put appends one change |
 | `collection.get(id)` | `GET /v1/collections/{name}/records/{id}` | `200` and the record with `ETag`, or `404` |
-| `collection.delete(id, { ifVersion? })` | `DELETE /v1/collections/{name}/records/{id}` | `204` with no body when the record is removed. `ifVersion` is `If-Match`. A miss or a stale version is `412`. An unconditional delete of a missing record is `404` |
+| `collection.delete(id, { ifVersion? })` | `DELETE /v1/collections/{name}/records/{id}` | `204` with no body when the record is removed. `ifVersion` is `If-Match`. A miss or a stale version is `412`. An unconditional delete of a missing record is `404`. A committed delete appends one change |
 | `collection.list({ limit?, cursor?, sort?, filter? })` | `GET /v1/collections/{name}/records` | `200` and `{ records, nextCursor }`, or `404`. See [List records](#list-records) |
 | `collection.aggregate({ where?, aggregates })` | `POST /v1/collections/{name}/query` | `200` and `{ groups }` with one group, or `404`. See [Aggregates](#aggregates) |
+| `collection.changes({ after?, limit? })` | `GET /v1/collections/{name}/changes` | `200` and `{ changes, nextPosition }`, or `404`. `410` when `after` is no longer available. See [Change log](#change-log) |
 
-Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Codes include `invalid_argument` (400), `unauthenticated` (401), `not_found` (404), `already_exists` (409), `idempotency_conflict` (409), and `precondition_failed` (412).
+Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Codes include `invalid_argument` (400), `unauthenticated` (401), `not_found` (404), `already_exists` (409), `idempotency_conflict` (409), `precondition_failed` (412), and `position_expired` (410).
 
 ## List records
 
@@ -186,7 +187,7 @@ Filterable fields are the declared fields, their aliases, and `id`. Values are r
 
 **Sort.** `sort=field` ascending, `sort=-field` descending, one field. Sortable: `id`, and integer or timestamp fields (or their aliases). Missing and null values come first ascending and last descending. Ties are broken by ascending `id`.
 
-**Errors.** `401` without a key (checked first), `404` for a missing collection, `405` with `Allow: GET` for other methods (after the key check, whatever else the request carries), `400` for a bad `limit`, `cursor`, `sort`, or filter, or for a body, `If-Match`, `If-None-Match`, or `Idempotency-Key`. This is the only route that accepts query parameters, and only `limit`, `cursor`, `sort`, and `filter[...]`.
+**Errors.** `401` without a key (checked first), `404` for a missing collection, `405` with `Allow: GET` for other methods (after the key check, whatever else the request carries), `400` for a bad `limit`, `cursor`, `sort`, or filter, or for a body, `If-Match`, `If-None-Match`, or `Idempotency-Key`. This route accepts only `limit`, `cursor`, `sort`, and `filter[...]`. The change log accepts only `after` and `limit`.
 
 ## Aggregates
 
@@ -253,6 +254,29 @@ MCP client config:
 
 `query_records` takes `collection` (required), `limit` (1 to 100), `cursor`, `sort` (`field` or `-field`) and `filter` (a field or alias mapped to a string, number or `null`, or to operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `prefix`). Example: `{"collection":"orders","filter":{"amount":{"gte":1000}},"sort":"-amount","limit":20}`. It returns `{ "records": [...], "nextCursor": string | null }` as JSON text. Unknown arguments, unknown operators, a bad collection name, `limit` outside 1 to 100, and non-scalar filter values are rejected before any request. Failures come back as tool errors (`isError`), not crashes: invalid input, a server that is down, `401` (bad key), `404` (unknown collection), a server-side `400`, and timeouts.
 
+## Change log
+
+Every committed record put and delete appends one entry, in that same store call, to the collection's change log. An entry is `{ position, type, id, version, time }`. `type` is `put` or `delete`. `version` is the version that was written, or the version that was deleted. `time` is the store clock in milliseconds at commit. The entry does not include the document; read the record to see its data. `position` and `nextPosition` are opaque. Pass `nextPosition` back as `after` to read strictly newer entries.
+
+```bash
+curl -sS -G http://127.0.0.1:8080/v1/collections/orders/changes \
+  -H 'authorization: Bearer dev-key' \
+  --data-urlencode 'limit=50'
+```
+
+```ts
+let after: string | undefined;
+const page = await orders.changes(after === undefined ? { limit: 50 } : { after, limit: 50 });
+
+after = page.nextPosition;
+```
+
+**Paging.** `limit` is a whole number from 1 to 100 and defaults to 50. A value above 100 is `400`, not clamped. Omit `after` to start at the oldest retained entry. When the page includes changes, `nextPosition` is the last entry's position. An empty page keeps the `after` you sent, or the position before any change when the log is still empty. Reading with `after` set to the previous `nextPosition` does not repeat or skip a committed entry, including when other puts and deletes commit between pages.
+
+**Retention.** Each collection keeps the last 10000 entries. Set `LAMEDDB_CHANGE_LOG_MAX` to a positive integer to change that. When a committed write would pass the cap, the oldest positions are dropped. An `after` from before that window, from another collection, or from a collection that was deleted and created again, is `410` `position_expired`. That response is not the current log. Take a snapshot of the records and call `changes` again without `after`. A raw number is not a position. An idempotent replay does not append an entry. A failed put or delete does not append an entry. Creating a collection does not append an entry. Deleting a collection drops its log, and a position from that collection is rejected after it is created again.
+
+**Errors.** `401` without a key, before the query or a body is read. `404` for a missing collection. `405` with `Allow: GET` for other methods. `400` for an unknown query parameter, a bad `limit`, a malformed or not-yet-committed `after`, a body, `If-Match`, `If-None-Match`, or `Idempotency-Key`. `410` `position_expired` when `after` is no longer available.
+
 ## Not in this slice
 
-Idempotency for collection creation, event emit, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create and get is rejected. `Idempotency-Key` on create, get, and delete is rejected. `If-None-Match` on get and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`. A request body on get or delete is rejected. Those inputs are not silently ignored.
+Idempotency for collection creation, event emit, consumer acknowledgements, push and long-poll delivery, the seven-day replay window, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create and get is rejected. `Idempotency-Key` on create, get, and delete is rejected. `If-None-Match` on get and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`, and `after` and `limit` on `GET /v1/collections/{name}/changes`. A request body on get or delete is rejected. Those inputs are not silently ignored. The change log is not exposed through the MCP tool.

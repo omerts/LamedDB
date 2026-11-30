@@ -13,6 +13,11 @@ export const LIMITS = {
   idempotencyTtlMs: 86_400_000,
   /** Default maximum of live keys kept for one collection. */
   maxIdempotencyKeysPerCollection: 10_000,
+  /** Default maximum of committed change-log entries kept for one collection. */
+  maxChangeLogEntries: 10_000,
+  defaultChangeLimit: 50,
+  maxChangeLimit: 100,
+  maxChangePositionLength: 512,
   maxAliases: 64,
   defaultListLimit: 50,
   maxListLimit: 100,
@@ -174,7 +179,7 @@ export function parsePutOptions(options: unknown): {
   };
 }
 
-const STORE_OPTIONS = new Set(["now", "idempotencyTtlMs", "maxIdempotencyKeys"]);
+const STORE_OPTIONS = new Set(["now", "idempotencyTtlMs", "maxIdempotencyKeys", "maxChangeLogEntries"]);
 
 const POSTGRES_STORE_OPTIONS = new Set([
   "connectionString",
@@ -183,6 +188,7 @@ const POSTGRES_STORE_OPTIONS = new Set([
   "now",
   "idempotencyTtlMs",
   "maxIdempotencyKeys",
+  "maxChangeLogEntries",
 ]);
 
 const SCHEMA_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -194,6 +200,7 @@ export interface PostgresStoreConfig {
   now: () => number;
   idempotencyTtlMs: number;
   maxIdempotencyKeys: number;
+  maxChangeLogEntries: number;
 }
 
 /**
@@ -245,6 +252,11 @@ export function parsePostgresStoreOptions(options: unknown): PostgresStoreConfig
       options.maxIdempotencyKeys,
       "maxIdempotencyKeys",
       LIMITS.maxIdempotencyKeysPerCollection,
+    ),
+    maxChangeLogEntries: parsePositiveInteger(
+      options.maxChangeLogEntries,
+      "maxChangeLogEntries",
+      LIMITS.maxChangeLogEntries,
     ),
   };
 }
@@ -307,6 +319,7 @@ export interface MemoryStoreRetention {
   now: () => number;
   idempotencyTtlMs: number;
   maxIdempotencyKeys: number;
+  maxChangeLogEntries: number;
 }
 
 /**
@@ -345,6 +358,11 @@ export function parseMemoryStoreOptions(options: unknown): MemoryStoreRetention 
       options.maxIdempotencyKeys,
       "maxIdempotencyKeys",
       LIMITS.maxIdempotencyKeysPerCollection,
+    ),
+    maxChangeLogEntries: parsePositiveInteger(
+      options.maxChangeLogEntries,
+      "maxChangeLogEntries",
+      LIMITS.maxChangeLogEntries,
     ),
   };
 }
@@ -435,11 +453,21 @@ export function apiKeysFromEnv(env: { LAMEDDB_API_KEYS?: unknown }): readonly st
   return parseApiKeys(keys);
 }
 
+/** Read `LAMEDDB_CHANGE_LOG_MAX`. Empty means the default cap. The value is a positive integer. */
+export function changeLogMaxFromEnv(env: { LAMEDDB_CHANGE_LOG_MAX?: unknown }): number {
+  if (env === null || typeof env !== "object") {
+    throw new LamedError("invalid_argument", "Environment must be an object.");
+  }
+
+  return parsePositiveInteger(env.LAMEDDB_CHANGE_LOG_MAX, "LAMEDDB_CHANGE_LOG_MAX", LIMITS.maxChangeLogEntries);
+}
+
 function defaultRetention(now: () => number): MemoryStoreRetention {
   return {
     now,
     idempotencyTtlMs: LIMITS.idempotencyTtlMs,
     maxIdempotencyKeys: LIMITS.maxIdempotencyKeysPerCollection,
+    maxChangeLogEntries: LIMITS.maxChangeLogEntries,
   };
 }
 

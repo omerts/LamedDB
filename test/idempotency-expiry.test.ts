@@ -690,6 +690,7 @@ describe("deleting a collection drops its keys", () => {
       deleteRecord: (collection, id, options) => store.deleteRecord(collection, id, options),
       listRecords: (input) => store.listRecords(input),
       aggregateRecords: (input) => store.aggregateRecords(input),
+      listChanges: (input) => store.listChanges(input),
       async putRecord(input) {
         if (input.collection === "orders" && !replaced) {
           replaced = true;
@@ -763,6 +764,7 @@ describe("deleting a collection drops its keys", () => {
       getRecord: (collection, id) => store.getRecord(collection, id),
       listRecords: (input) => store.listRecords(input),
       aggregateRecords: (input) => store.aggregateRecords(input),
+      listChanges: (input) => store.listChanges(input),
       putRecord: (input) => store.putRecord(input),
       async deleteRecord(collection, id, options) {
         if (collection === "orders" && !replaced) {

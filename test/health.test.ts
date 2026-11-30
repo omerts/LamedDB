@@ -63,6 +63,7 @@ describe("GET /health", () => {
       ["POST", "/v1/collections"],
       ["DELETE", "/v1/collections/orders"],
       ["GET", "/v1/collections/orders/records/a"],
+      ["GET", "/v1/collections/orders/changes"],
     ];
 
     for (const [method, path] of requests) {

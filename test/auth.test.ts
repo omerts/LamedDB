@@ -620,6 +620,7 @@ function explodingStore(): Store {
     deleteRecord: async () => fail(),
     listRecords: async () => fail(),
     aggregateRecords: async () => fail(),
+    listChanges: async () => fail(),
   };
 }
 
