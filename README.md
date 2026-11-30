@@ -46,8 +46,15 @@ Set `LAMEDDB_API_KEYS` to one or more comma-separated API keys before starting t
 
 Leave `LAMEDDB_DATABASE_URL` unset to keep the in-memory store. Set it to a PostgreSQL connection URL to keep collections, records, and the idempotency retry window after a restart. The server runs an idempotent migration on startup. The URL is never logged and is never included in an error.
 
+Start PostgreSQL in the background:
+
 ```bash
-docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
+docker run -d --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
+```
+
+Wait until `docker logs lameddb-postgres` says the database system is ready to accept connections, then start LamedDB:
+
+```bash
 LAMEDDB_API_KEYS=dev-key LAMEDDB_DATABASE_URL=postgres://lamed:lamed@127.0.0.1:5432/lamed npm run dev
 ```
 
@@ -98,6 +105,15 @@ await orders.delete("ord_123", { ifVersion: refunded.version });
 await db.admin.deleteCollection("orders");
 ```
 
+Save that as `snippet.ts` in this directory and run it while the server is up. The `lameddb` import loads `dist/`:
+
+```bash
+npm run build
+npx tsx snippet.ts
+```
+
+A clean run exits 0.
+
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/collections \
   -H 'authorization: Bearer dev-key' \
@@ -142,6 +158,20 @@ curl -sS -D - -o /dev/null -X DELETE http://127.0.0.1:8080/v1/collections/orders
 Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Codes include `invalid_argument` (400), `unauthenticated` (401), `not_found` (404), `already_exists` (409), `idempotency_conflict` (409), `precondition_failed` (412), and `position_expired` (410).
 
 ## List records
+
+Create the `orders` collection used by the list, aggregate, change-log, and MCP examples. It declares an `amount` alias for `totalCents` and stores one paid record. The API example removes `orders` at the end, so run these two calls first:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/collections \
+  -H 'authorization: Bearer dev-key' \
+  -H 'content-type: application/json' \
+  -d '{"name":"orders","fields":{"status":"string","createdAt":"timestamp","totalCents":"integer"},"aliases":{"amount":"totalCents"}}'
+
+curl -sS -X PUT http://127.0.0.1:8080/v1/collections/orders/records/ord_123 \
+  -H 'authorization: Bearer dev-key' \
+  -H 'content-type: application/json' \
+  -d '{"status":"paid","totalCents":12900,"createdAt":"2026-11-19T08:15:00.000Z"}'
+```
 
 ```bash
 curl -sS -G http://127.0.0.1:8080/v1/collections/orders/records \
@@ -237,8 +267,15 @@ The `Synthetic check` workflow runs it every six hours against an ephemeral nonp
 
 The benchmarker starts the server itself, once per layout, with the same workload, offered load, record shape, warmup, duration, concurrency, and seed. The record shape is `{ status: string, totalCents: integer, createdAt: timestamp }`. Layouts run one after the other. The memory server is started without `LAMEDDB_DATABASE_URL`. The PostgreSQL server is started only when that URL is set. Without it, PostgreSQL is skipped with a message and the memory numbers are not reported as a PostgreSQL result.
 
+Start PostgreSQL in the background when that container is not already running:
+
 ```bash
-docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
+docker run -d --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
+```
+
+Wait until `docker logs lameddb-postgres` says the database system is ready to accept connections, then:
+
+```bash
 LAMEDDB_DATABASE_URL=postgres://lamed:lamed@127.0.0.1:5432/lamed npm run bench
 ```
 
@@ -284,11 +321,13 @@ MCP client config:
 { "mcpServers": { "lameddb": { "command": "node", "args": ["dist/mcp/main.js"], "env": { "LAMEDDB_URL": "http://127.0.0.1:8080", "LAMEDDB_API_KEY": "dev-key" } } } }
 ```
 
-`query_records` takes `collection` (required), `limit` (1 to 100), `cursor`, `sort` (`field` or `-field`) and `filter` (a field or alias mapped to a string, number or `null`, or to operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `prefix`). Example: `{"collection":"orders","filter":{"amount":{"gte":1000}},"sort":"-amount","limit":20}`. It returns `{ "records": [...], "nextCursor": string | null }` as JSON text. Unknown arguments, unknown operators, a bad collection name, `limit` outside 1 to 100, and non-scalar filter values are rejected before any request. Failures come back as tool errors (`isError`), not crashes: invalid input, a server that is down, `401` (bad key), `404` (unknown collection), a server-side `400`, and timeouts.
+`query_records` takes `collection` (required), `limit` (1 to 100), `cursor`, `sort` (`field` or `-field`) and `filter` (a field or alias mapped to a string, number or `null`, or to operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `prefix`). Example, for the `orders` collection in [List records](#list-records): `{"collection":"orders","filter":{"amount":{"gte":1000}},"sort":"-amount","limit":20}`. It returns `{ "records": [...], "nextCursor": string | null }` as JSON text. Unknown arguments, unknown operators, a bad collection name, `limit` outside 1 to 100, and non-scalar filter values are rejected before any request. Failures come back as tool errors (`isError`), not crashes: invalid input, a server that is down, `401` (bad key), `404` (unknown collection), a server-side `400`, and timeouts.
 
 ## Change log
 
 Every committed record put and delete appends one entry, in that same store call, to the collection's change log. An entry is `{ position, type, id, version, time }`. `type` is `put` or `delete`. `version` is the version that was written, or the version that was deleted. `time` is the store clock in milliseconds at commit. The entry does not include the document; read the record to see its data. `position` and `nextPosition` are opaque. Pass `nextPosition` back as `after` to read strictly newer entries.
+
+Read the `orders` collection created in [List records](#list-records):
 
 ```bash
 curl -sS -G http://127.0.0.1:8080/v1/collections/orders/changes \
