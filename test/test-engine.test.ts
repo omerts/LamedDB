@@ -20,7 +20,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const vitest = fileURLToPath(new URL("../node_modules/vitest/vitest.mjs", import.meta.url));
 
 describe("LAMEDDB_TEST_ENGINE", () => {
-  it("defaults to memory and uses postgres when the test URL is set", () => {
+  it("defaults to memory even when a database URL is set", () => {
     expect(conformancePlan({})).toEqual({ engine: "memory", layout: "single" });
     expect(conformancePlan({ LAMEDDB_TEST_ENGINE: "  " })).toEqual({ engine: "memory", layout: "single" });
     expect(
@@ -31,7 +31,7 @@ describe("LAMEDDB_TEST_ENGINE", () => {
       databaseUrl: "postgres://db/lamed",
     });
     expect(conformancePlan({ LAMEDDB_TEST_DATABASE_URL: "  postgres://db/lamed  " })).toEqual({
-      engine: "postgres",
+      engine: "memory",
       layout: "single",
       databaseUrl: "postgres://db/lamed",
     });
@@ -103,6 +103,14 @@ describe("LAMEDDB_TEST_ENGINE", () => {
     expect(skipped.output).not.toContain("collections API");
   }, 60_000);
 
+  it("does not pass a targeted file when postgres was requested without a database URL", async () => {
+    const targeted = await runVitest({ LAMEDDB_TEST_ENGINE: "postgres" }, ["test/collections.test.ts"]);
+
+    expect(targeted.code, targeted.output).not.toBe(0);
+    expect(targeted.output).toContain(POSTGRES_CONFORMANCE_SKIP);
+    expect(targeted.output).not.toMatch(/Test Files\s+\d+ passed/);
+  }, 60_000);
+
   it("skips the split-layout run when postgres was requested without a database URL", async () => {
     const info = captureInfo();
 
@@ -149,14 +157,17 @@ function errorFrom(run: () => unknown): Error {
   throw new Error("expected a thrown error");
 }
 
-function runVitest(overrides: NodeJS.ProcessEnv): Promise<{ code: number | null; output: string }> {
+function runVitest(
+  overrides: NodeJS.ProcessEnv,
+  args: readonly string[] = [],
+): Promise<{ code: number | null; output: string }> {
   const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
 
   delete env.LAMEDDB_TEST_DATABASE_URL;
   delete env.LAMEDDB_TEST_LAYOUT;
 
   return collect(
-    spawn(process.execPath, [vitest, "run"], {
+    spawn(process.execPath, [vitest, "run", ...args], {
       cwd: repoRoot,
       env,
       stdio: ["ignore", "pipe", "pipe"],

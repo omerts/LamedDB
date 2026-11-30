@@ -17,8 +17,9 @@ export interface TestServer {
  * Start a server with a test key and return an SDK client and a fetch wrapper that send it.
  * Pass `apiKeys` to use a different list. The client and wrapper use the first key.
  * A caller-supplied `store` or `service` is used as given. Otherwise the server
- * registers the engine from `LAMEDDB_TEST_ENGINE` (memory, or postgres when
- * `LAMEDDB_TEST_DATABASE_URL` is set and the engine is unset) and routes through it.
+ * registers the engine from `LAMEDDB_TEST_ENGINE`. Unset or blank is memory, even
+ * when `LAMEDDB_TEST_DATABASE_URL` is set. `postgres` requires that URL and does
+ * not fall back to memory.
  * `LAMEDDB_TEST_LAYOUT=split` registers two instances that own disjoint collections.
  * A postgres schema is dropped when the server closes. The URL is not logged.
  */

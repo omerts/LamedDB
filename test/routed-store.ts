@@ -116,8 +116,10 @@ export class RoutedStore implements Store {
       consistency: "strong",
     });
     const method = route.store[operation];
+    const missingCollection =
+      COLLECTION_BEFORE_RECORD.has(operation) && !route.operations.includes("getCollection");
 
-    if (!route.operations.includes(operation) || typeof method !== "function") {
+    if (missingCollection || !route.operations.includes(operation) || typeof method !== "function") {
       throw new LamedError("internal", `No qualified route for operation "${operation}".`, {
         operation,
       });
@@ -132,9 +134,19 @@ export function routedStoreFor(store: Store, descriptor: EngineDescriptor, id: s
   return new RoutedStore(routerForEngines([{ id, store, descriptor }]));
 }
 
+const COLLECTION_BEFORE_RECORD = new Set<EngineOperation>([
+  "putRecord",
+  "getRecord",
+  "deleteRecord",
+  "listRecords",
+]);
+
 /**
  * Which of `owners` holds `name`. The same name always returns the same owner.
  * `owners` is in registration order. The first entry is the catalog default.
+ * The low bit of FNV-1a is only the parity of odd character codes, which put
+ * `orders` and `tickets` on that default. The high bits are flipped so `orders`
+ * is owned by the other engine and the two instances stay disjoint.
  */
 export function partitionOwner(name: string, owners: readonly string[]): string {
   const count = owners.length;
@@ -150,7 +162,8 @@ export function partitionOwner(name: string, owners: readonly string[]): string 
     hash = Math.imul(hash, 16777619);
   }
 
-  const owner = owners[(hash >>> 0) % count];
+  const slot = count - 1 - ((hash >>> 16) % count);
+  const owner = owners[slot];
 
   if (owner === undefined) {
     throw new Error("A routed layout needs at least one engine.");

@@ -120,7 +120,7 @@ export function conformanceInclude(env: NodeJS.ProcessEnv): ConformanceFiles {
 
 /**
  * Engine and layout for one suite process.
- * Unset `LAMEDDB_TEST_ENGINE` uses memory, or PostgreSQL when the test URL is set.
+ * Unset or blank `LAMEDDB_TEST_ENGINE` is memory, even when the test URL is set.
  * An explicit `postgres` without that URL throws instead of selecting memory.
  */
 export function conformancePlan(env: NodeJS.ProcessEnv): ConformancePlan {
@@ -138,19 +138,11 @@ export function conformancePlan(env: NodeJS.ProcessEnv): ConformancePlan {
 }
 
 function selectedEngine(requested: TestEngineName | undefined, url: string | undefined): TestEngineName {
-  if (requested === "memory") {
-    return "memory";
-  }
-
   if (requested === "postgres") {
     if (url === undefined) {
       throw new Error(POSTGRES_URL_REQUIRED);
     }
 
-    return "postgres";
-  }
-
-  if (url !== undefined) {
     return "postgres";
   }
 

@@ -10,7 +10,7 @@ import {
   postgresStoreDescriptor,
   type PostgresStoreOptions,
 } from "../src/index.js";
-import { POSTGRES_ROUTED_CONTRACT_SKIP, conformancePlan, configuredDatabaseUrl } from "./test-engine.js";
+import { POSTGRES_ROUTED_CONTRACT_SKIP, conformancePlan } from "./test-engine.js";
 import { routedStoreFor } from "./routed-store.js";
 import { runStoreContract, type StoreContractOptions } from "./store-contract.js";
 
@@ -22,10 +22,15 @@ runStoreContract("MemoryStore through the router", (options) =>
   routedStoreFor(new MemoryStore(options), memoryStoreDescriptor(), "memory"),
 );
 
-const testDatabaseUrl = configuredDatabaseUrl(process.env.LAMEDDB_TEST_DATABASE_URL);
+const testDatabaseUrl = plan.engine === "postgres" ? plan.databaseUrl : undefined;
 
 if (testDatabaseUrl === undefined) {
-  process.stdout.write(`${POSTGRES_ROUTED_CONTRACT_SKIP}\n`);
+  const reason =
+    plan.databaseUrl === undefined
+      ? POSTGRES_ROUTED_CONTRACT_SKIP
+      : "Skipping routed PostgreSQL store contract: LAMEDDB_TEST_ENGINE is not postgres.";
+
+  process.stdout.write(`${reason}\n`);
 
   describe("PostgresStore through the router", () => {
     it.skip("runs against PostgreSQL when LAMEDDB_TEST_DATABASE_URL is set", () => {});

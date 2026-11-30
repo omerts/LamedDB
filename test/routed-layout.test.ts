@@ -4,11 +4,13 @@ import {
   LamedDB,
   LamedError,
   SINGLE_STORE_ENGINE_ID,
+  memoryStoreDescriptor,
   type CollectionInfo,
   type RecordEnvelope,
+  type Store,
 } from "../src/index.js";
 import { startTestServer } from "./helpers.js";
-import { openRoutedEngines, partitionOwner } from "./routed-store.js";
+import { openRoutedEngines, partitionOwner, routedStoreFor } from "./routed-store.js";
 import { POSTGRES_URL_REQUIRED } from "./test-engine.js";
 
 const SPLIT_IDS = ["memory-a", "memory-b"] as const;
@@ -17,10 +19,16 @@ const NAMES = ["orders", "tickets", "events", "notes", "users", "invoices", "pay
 
 describe("routed engine layout", () => {
   it("registers one memory engine and serves it through the router", async () => {
-    const opened = await openRoutedEngines({ engine: "memory", layout: "single" });
-    const started = await startTestServer({ service: opened.service });
+    const resources: Array<{ close(): Promise<void> }> = [];
 
     try {
+      const opened = await openRoutedEngines({ engine: "memory", layout: "single" });
+
+      resources.push(opened);
+
+      const started = await startTestServer({ service: opened.service });
+
+      resources.push(started.server);
       expect([...opened.stores.keys()]).toEqual([SINGLE_STORE_ENGINE_ID]);
 
       const created = await started.db.admin.createCollection("orders", { fields: { status: "string" } });
@@ -29,12 +37,14 @@ describe("routed engine layout", () => {
       expect(created).toEqual({ name: "orders", fields: { status: "string" } });
       expect(await opened.stores.get(SINGLE_STORE_ENGINE_ID)?.getRecord("orders", "a")).toEqual(written);
     } finally {
-      await started.server.close();
-      await opened.close();
+      await closeResources(resources);
     }
   });
 
   it("serves disjoint collections from two engines and matches a single engine", async () => {
+    expect(partitionOwner("orders", SPLIT_IDS)).toBe("memory-b");
+    expect(partitionOwner("tickets", SPLIT_IDS)).not.toBe(partitionOwner("orders", SPLIT_IDS));
+
     const leftName = NAMES.find((name) => partitionOwner(name, SPLIT_IDS) === "memory-a");
     const rightName = NAMES.find((name) => partitionOwner(name, SPLIT_IDS) === "memory-b");
 
@@ -45,12 +55,24 @@ describe("routed engine layout", () => {
       throw new Error("expected the sample names to land on both engines");
     }
 
-    const split = await openRoutedEngines({ engine: "memory", layout: "split" });
-    const single = await openRoutedEngines({ engine: "memory", layout: "single" });
-    const splitServer = await startTestServer({ service: split.service });
-    const singleServer = await startTestServer({ service: single.service });
+    const resources: Array<{ close(): Promise<void> }> = [];
 
     try {
+      const split = await openRoutedEngines({ engine: "memory", layout: "split" });
+
+      resources.push(split);
+
+      const single = await openRoutedEngines({ engine: "memory", layout: "single" });
+
+      resources.push(single);
+
+      const splitServer = await startTestServer({ service: split.service });
+
+      resources.push(splitServer.server);
+
+      const singleServer = await startTestServer({ service: single.service });
+
+      resources.push(singleServer.server);
       expect([...split.stores.keys()]).toEqual([...SPLIT_IDS]);
 
       const splitLeft = await roundTrip(splitServer.db, leftName, async () => {
@@ -75,10 +97,7 @@ describe("routed engine layout", () => {
       expect(await split.stores.get("memory-a")?.getCollection(leftName)).toBeNull();
       expect(await split.stores.get("memory-b")?.getCollection(rightName)).toBeNull();
     } finally {
-      await splitServer.server.close();
-      await singleServer.server.close();
-      await split.close();
-      await single.close();
+      await closeResources(resources);
     }
   });
 
@@ -87,6 +106,53 @@ describe("routed engine layout", () => {
     await expect(openRoutedEngines({ engine: "postgres", layout: "split", databaseUrl: "   " })).rejects.toThrow(
       /Refusing to use the in-memory engine/,
     );
+  });
+});
+
+describe("RoutedStore record routes", () => {
+  it("rejects a record route that does not advertise getCollection and does not call storage", async () => {
+    const calls: string[] = [];
+    const tracking = new Proxy({} as Store, {
+      get(_target, property) {
+        if (property === "then") {
+          return undefined;
+        }
+
+        return () => {
+          calls.push(String(property));
+
+          return Promise.reject(new Error(`storage call ${String(property)}`));
+        };
+      },
+    });
+    const descriptor = memoryStoreDescriptor();
+
+    descriptor.operations = ["putRecord", "getRecord", "deleteRecord", "listRecords"];
+
+    const routed = routedStoreFor(tracking, descriptor, "partial");
+    const record = {
+      collection: "orders",
+      id: "a",
+      data: { status: "open" },
+      createOnly: false,
+      collectionRevision: 1,
+    };
+
+    expect(() => routed.putRecord(record)).toThrow(expect.objectContaining({ code: "internal" }));
+    expect(() => routed.getRecord("orders", "a")).toThrow(expect.objectContaining({ code: "internal" }));
+    expect(() => routed.deleteRecord("orders", "a", { ifVersion: 1 })).toThrow(
+      expect.objectContaining({ code: "internal" }),
+    );
+    expect(() =>
+      routed.listRecords({
+        collection: "orders",
+        collectionRevision: 1,
+        filters: [],
+        sort: { field: "id", direction: "asc" },
+        limit: 1,
+      }),
+    ).toThrow(expect.objectContaining({ code: "internal" }));
+    expect(calls).toEqual([]);
   });
 });
 
@@ -136,4 +202,20 @@ async function roundTrip(db: LamedDB, name: string, whileStored?: () => Promise<
     listed: page.records.map((record) => record.id),
     afterDelete,
   };
+}
+
+async function closeResources(resources: Array<{ close(): Promise<void> }>): Promise<void> {
+  const errors: unknown[] = [];
+
+  for (const resource of resources.reverse()) {
+    try {
+      await resource.close();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+
+  if (errors.length > 0) {
+    throw errors[0];
+  }
 }

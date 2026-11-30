@@ -10,6 +10,7 @@ if (postgresRequestedWithoutDatabase(process.env)) {
   process.stdout.write(`${POSTGRES_CONFORMANCE_SKIP}\n`);
 }
 
+const postgresMissing = postgresRequestedWithoutDatabase(process.env);
 const files = conformanceInclude(process.env);
 
 export default defineConfig({
@@ -17,6 +18,7 @@ export default defineConfig({
     environment: "node",
     include: files.include,
     exclude: files.exclude,
-    passWithNoTests: true,
+    // A targeted file that does not match the skip file must not exit 0 with nothing run.
+    passWithNoTests: !postgresMissing,
   },
 });
