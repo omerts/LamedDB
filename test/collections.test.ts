@@ -2,7 +2,15 @@ import { request as httpRequest } from "node:http";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { LamedDB, LamedError, type FieldType, type JsonObject, type JsonValue, type RunningServer } from "../src/index.js";
+import {
+  LamedDB,
+  LamedError,
+  type DeleteOptions,
+  type FieldType,
+  type JsonObject,
+  type JsonValue,
+  type RunningServer,
+} from "../src/index.js";
 import { LIMITS, parseCollectionName, parseRecordId, validateDocument } from "../src/validate.js";
 import { startTestServer, TEST_API_KEY } from "./helpers.js";
 
@@ -507,7 +515,7 @@ describe("collections API", () => {
     });
   });
 
-  it("rejects If-Match, If-None-Match, and Idempotency-Key on delete and leaves the record unchanged", async () => {
+  it("rejects If-None-Match and Idempotency-Key on delete and leaves the record unchanged", async () => {
     await db.admin.createCollection("orders", { fields: { status: "string" } });
     await db.collection("orders").put("ord_123", { status: "open" });
     await db.collection("orders").put("ord_123", { status: "paid" });
@@ -515,18 +523,19 @@ describe("collections API", () => {
     const baseUrl = `${running?.url}/v1/collections/orders/records/ord_123`;
     const cases = [
       {
-        header: "if-match",
-        value: '"2"',
-        message: "If-Match is not supported yet. Conditional replaces are a follow-up.",
-      },
-      {
-        header: "if-none-match",
-        value: "*",
+        headers: { "if-none-match": "*" },
         message: "If-None-Match is not supported yet.",
       },
       {
-        header: "idempotency-key",
-        value: "delete-ord-123",
+        headers: { "idempotency-key": "delete-ord-123" },
+        message: "Idempotency-Key is not supported yet.",
+      },
+      {
+        headers: { "if-match": '"2"', "if-none-match": "*" },
+        message: "If-None-Match is not supported yet.",
+      },
+      {
+        headers: { "if-match": '"2"', "idempotency-key": "delete-ord-123" },
         message: "Idempotency-Key is not supported yet.",
       },
     ];
@@ -534,7 +543,7 @@ describe("collections API", () => {
     for (const entry of cases) {
       const response = await fetch(baseUrl, {
         method: "DELETE",
-        headers: { [entry.header]: entry.value },
+        headers: entry.headers,
       });
 
       expect(response.status).toBe(400);
@@ -551,6 +560,236 @@ describe("collections API", () => {
       version: 2,
       data: { status: "paid" },
     });
+  });
+
+  it("deletes a record when If-Match is the current version and continues at last + 1", async () => {
+    await db.admin.createCollection("orders", { fields: { status: "string" } });
+
+    const orders = db.collection("orders");
+    const created = await orders.put("ord_123", { status: "open" });
+
+    await orders.put("ord_other", { status: "held" });
+
+    let seenIfMatch: string | null = null;
+    const watched = new LamedDB({
+      baseUrl: running?.url ?? "",
+      apiKey: TEST_API_KEY,
+      fetch: async (input, init) => {
+        seenIfMatch = new Headers(init?.headers).get("if-match");
+
+        return fetch(input, init);
+      },
+    });
+
+    await expect(watched.collection("orders").delete("ord_123", { ifVersion: created.version })).resolves.toBeUndefined();
+    expect(seenIfMatch).toBe('"1"');
+
+    const removed = await fetch(`${running?.url}/v1/collections/orders/records/ord_other`, {
+      method: "DELETE",
+      headers: { "if-match": '"1"' },
+    });
+
+    expect(removed.status).toBe(204);
+    expect(await removed.text()).toBe("");
+    await expect(orders.get("ord_123")).rejects.toMatchObject({ code: "not_found", status: 404 });
+    await expect(orders.get("ord_other")).rejects.toMatchObject({ code: "not_found", status: 404 });
+
+    const recreated = await orders.put("ord_123", { status: "open" });
+
+    expect(recreated).toEqual({
+      id: "ord_123",
+      version: 2,
+      data: { status: "open" },
+    });
+  });
+
+  it("returns 412 for a stale If-Match or for If-Match on a missing record and deletes nothing", async () => {
+    await db.admin.createCollection("orders", { fields: { status: "string" } });
+
+    const orders = db.collection("orders");
+    await orders.put("ord_123", { status: "open" });
+    await orders.put("ord_123", { status: "paid" });
+
+    await expect(orders.delete("ord_123", { ifVersion: 1 })).rejects.toMatchObject({
+      code: "precondition_failed",
+      status: 412,
+      message: 'Record "ord_123" in collection "orders" is version 2, not 1.',
+    });
+
+    const stale = await fetch(`${running?.url}/v1/collections/orders/records/ord_123`, {
+      method: "DELETE",
+      headers: { "if-match": '"1"' },
+    });
+
+    expect(stale.status).toBe(412);
+    await expect(stale.json()).resolves.toEqual({
+      error: {
+        code: "precondition_failed",
+        message: 'Record "ord_123" in collection "orders" is version 2, not 1.',
+      },
+    });
+    await expect(orders.delete("ord_missing", { ifVersion: 1 })).rejects.toMatchObject({
+      code: "precondition_failed",
+      status: 412,
+      message: 'Record "ord_missing" was not found in collection "orders".',
+    });
+    await expect(db.collection("missing").delete("ord_123", { ifVersion: 1 })).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+      message: 'Collection "missing" does not exist.',
+    });
+    await expect(orders.get("ord_123")).resolves.toEqual({
+      id: "ord_123",
+      version: 2,
+      data: { status: "paid" },
+    });
+  });
+
+  it("returns 400 for a malformed If-Match on delete and leaves the record unchanged", async () => {
+    await db.admin.createCollection("orders", { fields: { status: "string" } });
+    await db.collection("orders").put("ord_123", { status: "open" });
+
+    const baseUrl = `${running?.url}/v1/collections/orders/records/ord_123`;
+    const malformed = [
+      { header: "*", message: 'If-Match must be a quoted version, such as "1".' },
+      { header: "1", message: 'If-Match must be a quoted version, such as "1".' },
+      { header: '"1", "2"', message: "If-Match must be a single quoted version." },
+      { header: 'W/"1"', message: 'If-Match must be a quoted version, such as "1".' },
+      { header: '"abc"', message: 'If-Match must be a quoted version, such as "1".' },
+      { header: '"01"', message: 'If-Match must be a quoted version, such as "1".' },
+      { header: '"9007199254740992"', message: 'If-Match must be a quoted version, such as "1".' },
+    ];
+
+    for (const entry of malformed) {
+      const response = await fetch(baseUrl, {
+        method: "DELETE",
+        headers: { "if-match": entry.header },
+      });
+
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({
+        error: {
+          code: "invalid_argument",
+          message: entry.message,
+        },
+      });
+    }
+
+    const withQuery = await fetch(`${baseUrl}?ifVersion=1`, {
+      method: "DELETE",
+      headers: { "if-match": '"1"' },
+    });
+
+    expect(withQuery.status).toBe(400);
+    await expect(withQuery.json()).resolves.toMatchObject({
+      error: { code: "invalid_argument", message: 'Unknown query parameter "ifVersion".' },
+    });
+
+    const withBody = await fetch(baseUrl, {
+      method: "DELETE",
+      headers: { "content-type": "application/json", "if-match": '"1"' },
+      body: JSON.stringify({ ifVersion: 1 }),
+    });
+
+    expect(withBody.status).toBe(400);
+    await expect(withBody.json()).resolves.toMatchObject({
+      error: { code: "invalid_argument", message: "Delete does not accept a request body." },
+    });
+    await expect(db.collection("orders").get("ord_123")).resolves.toEqual({
+      id: "ord_123",
+      version: 1,
+      data: { status: "open" },
+    });
+  });
+
+  it("rejects unknown delete options before the request is sent", async () => {
+    await db.admin.createCollection("orders", { fields: { status: "string" } });
+
+    const orders = db.collection("orders");
+    const created = await orders.put("ord_123", { status: "open" });
+    let calls = 0;
+    const watched = new LamedDB({
+      baseUrl: running?.url ?? "",
+      apiKey: TEST_API_KEY,
+      fetch: async (input, init) => {
+        calls += 1;
+
+        return fetch(input, init);
+      },
+    });
+    const hidden: DeleteOptions = {};
+
+    Object.defineProperty(hidden, "ttl", { value: 1, enumerable: false });
+
+    await expect(watched.collection("orders").delete("ord_123", { ttl: 1 } as DeleteOptions)).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: 'Unknown delete option "ttl".',
+    });
+    await expect(
+      watched.collection("orders").delete("ord_123", { collectionRevision: 1 } as DeleteOptions),
+    ).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: 'Unknown delete option "collectionRevision".',
+    });
+    await expect(watched.collection("orders").delete("ord_123", hidden)).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: 'Unknown delete option "ttl".',
+    });
+    await expect(
+      watched.collection("orders").delete("ord_123", { [Symbol("lane")]: true } as DeleteOptions),
+    ).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: 'Unknown delete option "lane".',
+    });
+    await expect(
+      watched.collection("orders").delete("ord_123", { ifVersion: 1.5 } as DeleteOptions),
+    ).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: "ifVersion must be a non-negative safe integer.",
+    });
+    await expect(watched.collection("orders").delete("ord_123", "1" as unknown as DeleteOptions)).rejects.toMatchObject({
+      code: "invalid_argument",
+      status: 400,
+      message: "Delete options must be an object.",
+    });
+    expect(calls).toBe(0);
+    await expect(orders.get("ord_123")).resolves.toEqual(created);
+  });
+
+  it("lets a conditional delete and a put resolve without losing the write", async () => {
+    await db.admin.createCollection("orders", { fields: { status: "string" } });
+
+    const orders = db.collection("orders");
+
+    await orders.put("ord_123", { status: "open" });
+
+    const [deleted, written] = await Promise.allSettled([
+      orders.delete("ord_123", { ifVersion: 1 }),
+      orders.put("ord_123", { status: "paid" }),
+    ]);
+
+    expect(written.status).toBe("fulfilled");
+
+    if (written.status !== "fulfilled") {
+      throw new Error("Expected the put to land.");
+    }
+
+    await expect(orders.get("ord_123")).resolves.toEqual(written.value);
+    expect(written.value).toEqual({ id: "ord_123", version: 2, data: { status: "paid" } });
+
+    if (deleted.status === "fulfilled") {
+      expect(written.value.version).toBe(2);
+    } else {
+      expect(deleted.reason).toMatchObject({
+        code: "precondition_failed",
+        status: 412,
+      });
+    }
   });
 
   it("rejects a query parameter or a body on delete and leaves the record unchanged", async () => {

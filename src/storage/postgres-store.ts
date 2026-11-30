@@ -3,18 +3,20 @@ import type { PoolClient, QueryResultRow } from "pg";
 
 import { LamedError } from "../errors.js";
 import type { AliasMap, CollectionInfo, FieldMap, FieldType, JsonObject, RecordEnvelope } from "../types.js";
-import { assertNoEmbeddedNul, parsePostgresStoreOptions } from "../validate.js";
+import { assertNoEmbeddedNul, parseDeleteRecordOptions, parsePostgresStoreOptions } from "../validate.js";
 import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
-import type {
-  AggregateRecordsInput,
-  AggregateRecordsResult,
-  CollectionState,
-  IdempotentPut,
-  ListRecordsInput,
-  ListRecordsResult,
-  PutRecordInput,
-  PutRecordResult,
-  Store,
+import {
+  recordForDelete,
+  type AggregateRecordsInput,
+  type AggregateRecordsResult,
+  type CollectionState,
+  type DeleteRecordOptions,
+  type IdempotentPut,
+  type ListRecordsInput,
+  type ListRecordsResult,
+  type PutRecordInput,
+  type PutRecordResult,
+  type Store,
 } from "./store.js";
 
 /** One committed put or delete. Position increases by 1 for each committed mutation in the collection. */
@@ -425,20 +427,29 @@ export class PostgresStore implements Store {
     };
   }
 
-  async deleteRecord(collection: string, id: string): Promise<boolean> {
+  async deleteRecord(collection: string, id: string, options?: DeleteRecordOptions): Promise<boolean> {
+    const parsed = parseDeleteRecordOptions(options);
+
     return this.withTransaction(async (client) => {
-      await this.lockCollection(client, collection);
+      const locked = await this.lockCollection(client, collection);
+
+      if (parsed.collectionRevision !== undefined && locked.revision !== parsed.collectionRevision) {
+        throw new LamedError("not_found", `Collection "${collection}" was replaced before the write.`);
+      }
 
       const existing = await this.lockRecord(client, collection, id);
+      // The collection lock is held through commit, so this compare and the
+      // delete below cannot both succeed against a put of a newer version.
+      const target = recordForDelete(collection, id, existing, parsed.ifVersion);
 
-      if (existing === undefined) {
+      if (target === undefined) {
         return false;
       }
 
       const clock = this.readNow();
 
       await client.query(`DELETE FROM ${this.records} WHERE collection = $1 AND id = $2`, [collection, id]);
-      await this.appendChange(client, collection, "delete", id, existing.version, clock);
+      await this.appendChange(client, collection, "delete", id, target.version, clock);
       await this.beforeCommit();
 
       return true;

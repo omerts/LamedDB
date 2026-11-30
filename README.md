@@ -57,7 +57,7 @@ Declared field types are `string`, `integer` (a JSON safe integer), and `timesta
 
 `createOnly` is sent as `If-None-Match: *`. If the record already exists, the response is `412` and the stored record is unchanged.
 
-`ifVersion` is sent as `If-Match: "<version>"`. `GET` and `PUT` return that version in `ETag`. A matching `If-Match` replaces the record and the new version is one higher. A stale `If-Match`, or `If-Match` when the id is missing, is `412` and writes nothing. `*`, a list, and any other `If-Match` value are `400`. `If-Match` together with `If-None-Match` is `400`.
+`ifVersion` is sent as `If-Match: "<version>"` on put and on delete. `GET` and `PUT` return that version in `ETag`. A matching `If-Match` on put replaces the record and the new version is one higher. A matching `If-Match` on delete removes the record and returns `204`. A stale `If-Match`, or `If-Match` when the id is missing, is `412` and changes nothing. `*`, a list, and any other `If-Match` value are `400`. `If-Match` together with `If-None-Match` is `400` on put. `If-None-Match` on delete is `400`.
 
 `idempotencyKey` is sent as `Idempotency-Key` (1–255 printable ASCII characters, with no leading or trailing whitespace). The same put — same collection, id, document, and options, including `ifVersion` — returns the original status and body and does not write again. A different put that reuses the key returns `409` `idempotency_conflict` and does not write. A failed put (`4xx`) is not remembered, so a corrected retry can use the same key. Keys are scoped to one collection. A later record delete does not clear the key: the retry still returns the original put and does not recreate the record. `If-Match` and `Idempotency-Key` can be sent on the same put. Collection create, collection delete, record get, and record delete reject the idempotency header.
 
@@ -87,12 +87,12 @@ await orders.put(
 );
 
 const order = await orders.get("ord_123");
-await orders.put(
+const refunded = await orders.put(
   "ord_123",
   { status: "refunded", totalCents: 0, createdAt: "2026-11-19T08:15:00.000Z" },
   { ifVersion: order.version },
 );
-await orders.delete("ord_123");
+await orders.delete("ord_123", { ifVersion: refunded.version });
 await db.admin.deleteCollection("orders");
 ```
 
@@ -119,7 +119,8 @@ curl -sS -D - -X PUT http://127.0.0.1:8080/v1/collections/orders/records/ord_123
   -d '{"status":"refunded","totalCents":0,"createdAt":"2026-11-19T08:15:00.000Z"}'
 
 curl -sS -D - -o /dev/null -X DELETE http://127.0.0.1:8080/v1/collections/orders/records/ord_123 \
-  -H 'authorization: Bearer dev-key'
+  -H 'authorization: Bearer dev-key' \
+  -H 'if-match: "2"'
 
 curl -sS -D - -o /dev/null -X DELETE http://127.0.0.1:8080/v1/collections/orders \
   -H 'authorization: Bearer dev-key'
@@ -131,7 +132,7 @@ curl -sS -D - -o /dev/null -X DELETE http://127.0.0.1:8080/v1/collections/orders
 | `admin.deleteCollection(name)` | `DELETE /v1/collections/{name}` | `204` with no body, or `404`. Drops the collection's records and idempotency keys |
 | `collection.put(id, data, options?)` | `PUT /v1/collections/{name}/records/{id}` | `201` on create, `200` on replace, body `{ id, version, data }`, `ETag: "<version>"`. `ifVersion` is `If-Match`. A miss is `412` |
 | `collection.get(id)` | `GET /v1/collections/{name}/records/{id}` | `200` and the record with `ETag`, or `404` |
-| `collection.delete(id)` | `DELETE /v1/collections/{name}/records/{id}` | `204` with no body, or `404` |
+| `collection.delete(id, { ifVersion? })` | `DELETE /v1/collections/{name}/records/{id}` | `204` with no body when the record is removed. `ifVersion` is `If-Match`. A miss or a stale version is `412`. An unconditional delete of a missing record is `404` |
 | `collection.list({ limit?, cursor?, sort?, filter? })` | `GET /v1/collections/{name}/records` | `200` and `{ records, nextCursor }`, or `404`. See [List records](#list-records) |
 | `collection.aggregate({ where?, aggregates })` | `POST /v1/collections/{name}/query` | `200` and `{ groups }` with one group, or `404`. See [Aggregates](#aggregates) |
 
@@ -223,7 +224,7 @@ An aggregate name is a letter or underscore, then letters, digits, or underscore
 
 ## Synthetic check
 
-`scripts/synthetic-check.mjs` checks a running server with a real round trip: `GET /health`, then create a temporary collection, put two records, find the expected one with a filtered list (a filter for any other status returns nothing), read it back, and delete the collection. Deletion runs only after this check created the collection, including when a later assertion fails, and any cleanup response other than `204` fails the check. Run it with `LAMEDDB_URL=http://127.0.0.1:8080 LAMEDDB_API_KEY=dev-key node scripts/synthetic-check.mjs`. It exits `0` on a pass, `1` on a failed assertion or request, and `2` when a variable is missing. Set `LAMEDDB_CHECK_EXPECT_STATUS` to a value the check does not write to force a failure.
+`scripts/synthetic-check.mjs` checks a running server with a real round trip: `GET /health`, then create a temporary collection, put two records, find the expected one with a filtered list (a filter for any other status returns nothing), read it back, reject a stale `If-Match` delete with `412`, reject `If-None-Match` and `Idempotency-Key` on that delete with `400`, delete the record with a matching `If-Match` (`204`, and that record is gone), and delete the collection. Deletion runs only after this check created the collection, including when a later assertion fails, and any cleanup response other than `204` fails the check. Run it with `LAMEDDB_URL=http://127.0.0.1:8080 LAMEDDB_API_KEY=dev-key node scripts/synthetic-check.mjs`. It exits `0` on a pass, `1` on a failed assertion or request, and `2` when a variable is missing. Set `LAMEDDB_CHECK_EXPECT_STATUS` to a value the check does not write to force a failure.
 
 The `Synthetic check` workflow runs it every six hours against an ephemeral nonproduction staging instance (the built server on the runner, with PostgreSQL). Run it by hand from the Actions tab with `expect_status` set to a value such as `refunded` to test the failure alert.
 
@@ -252,4 +253,4 @@ MCP client config:
 
 ## Not in this slice
 
-Idempotency for collection creation, event emit, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create, get, and delete is rejected. `Idempotency-Key` on create, get, and delete is rejected. `If-None-Match` on get and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`. A request body on get or delete is rejected. Those inputs are not silently ignored.
+Idempotency for collection creation, event emit, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create and get is rejected. `Idempotency-Key` on create, get, and delete is rejected. `If-None-Match` on get and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`. A request body on get or delete is rejected. Those inputs are not silently ignored.

@@ -18,6 +18,7 @@ interface CheckResult {
 
 interface StoredRecord {
   id: string;
+  version: number;
   data: Record<string, unknown>;
 }
 
@@ -28,6 +29,12 @@ interface StubBehavior {
   listAll?: boolean;
   /** Every list returns the paid record, even when the filter asks for something else. */
   listPaidForEveryFilter?: boolean;
+  /** Record DELETE succeeds and removes the record, whatever If-Match says. */
+  ignoreDeletePreconditions?: boolean;
+  /** `If-None-Match` on record DELETE removes the record and returns 204. */
+  acceptIfNoneMatch?: boolean;
+  /** `Idempotency-Key` on record DELETE removes the record and returns 204. */
+  acceptIdempotencyOnDelete?: boolean;
 }
 
 interface Stub {
@@ -59,6 +66,16 @@ function collectionName(output: string): string {
   }
 
   return name;
+}
+
+function singleHeader(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+
+  if (Array.isArray(value)) {
+    return value[0];
+  }
+
+  return value;
 }
 
 function send(res: ServerResponse, status: number, body?: unknown): void {
@@ -118,7 +135,7 @@ async function startStub(behavior: StubBehavior = {}): Promise<Stub> {
       const data = JSON.parse(await readBody(req)) as Record<string, unknown>;
       const id = decodeURIComponent(recordMatch[2] ?? "");
 
-      records.push({ id, data });
+      records.push({ id, version: 1, data });
       send(res, 201, { id, version: 1, data });
 
       return;
@@ -128,7 +145,48 @@ async function startStub(behavior: StubBehavior = {}): Promise<Stub> {
       const id = decodeURIComponent(recordMatch[2] ?? "");
       const found = records.find((record) => record.id === id);
 
-      send(res, 200, { id, version: 1, data: found?.data ?? {} });
+      if (found === undefined) {
+        send(res, 404, { error: { code: "not_found", message: "missing" } });
+
+        return;
+      }
+
+      send(res, 200, { id, version: found.version, data: found.data });
+
+      return;
+    }
+
+    if (recordMatch && method === "DELETE") {
+      const id = decodeURIComponent(recordMatch[2] ?? "");
+      const index = records.findIndex((record) => record.id === id);
+      const found = index === -1 ? undefined : records[index];
+      const ifMatch = singleHeader(req, "if-match");
+      const ifNone = singleHeader(req, "if-none-match");
+      const idempotency = singleHeader(req, "idempotency-key");
+
+      if (ifNone !== undefined) {
+        if (!behavior.acceptIfNoneMatch) {
+          send(res, 400, { error: { code: "invalid_argument", message: "rejected" } });
+
+          return;
+        }
+      } else if (idempotency !== undefined) {
+        if (!behavior.acceptIdempotencyOnDelete) {
+          send(res, 400, { error: { code: "invalid_argument", message: "rejected" } });
+
+          return;
+        }
+      } else if (!behavior.ignoreDeletePreconditions && ifMatch !== `"${found?.version ?? 1}"`) {
+        send(res, 412, { error: { code: "precondition_failed", message: "stale" } });
+
+        return;
+      }
+
+      if (index !== -1) {
+        records.splice(index, 1);
+      }
+
+      send(res, 204);
 
       return;
     }
@@ -290,6 +348,33 @@ describe("scripts/synthetic-check.mjs", () => {
     expect(result.stderr).not.toContain("cleanup:");
     expect(server.deletes).toEqual([]);
     expect(server.createdNames).toHaveLength(1);
+  });
+
+  it("fails when a record delete ignores If-Match", async () => {
+    const server = await stub({ ignoreDeletePreconditions: true });
+    const result = await runCheck({ LAMEDDB_URL: server.url, LAMEDDB_API_KEY: TEST_API_KEY });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("stale if-match delete: expected HTTP 412, got 204");
+    expect(result.stdout).not.toContain("synthetic-check PASS");
+  });
+
+  it("fails when record delete accepts If-None-Match", async () => {
+    const server = await stub({ acceptIfNoneMatch: true });
+    const result = await runCheck({ LAMEDDB_URL: server.url, LAMEDDB_API_KEY: TEST_API_KEY });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("if-none-match delete: expected HTTP 400, got 204");
+    expect(result.stdout).not.toContain("synthetic-check PASS");
+  });
+
+  it("fails when record delete accepts Idempotency-Key", async () => {
+    const server = await stub({ acceptIdempotencyOnDelete: true });
+    const result = await runCheck({ LAMEDDB_URL: server.url, LAMEDDB_API_KEY: TEST_API_KEY });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("idempotency-key delete: expected HTTP 400, got 204");
+    expect(result.stdout).not.toContain("synthetic-check PASS");
   });
 
   it("fails when cleanup returns 404 after a successful round trip", async () => {

@@ -5,6 +5,7 @@ import { fieldValue } from "../src/storage/query.js";
 import type {
   AggregateRecordsResult,
   CollectionState,
+  DeleteRecordOptions,
   ListRecordsInput,
   ListRecordsResult,
   PutRecordInput,
@@ -528,7 +529,151 @@ export function runStoreContract(
         const written = await put(store, tickets, "a", { status: "open" });
 
         await expect(store.deleteRecord("orders", "a")).rejects.toMatchObject(rejection("not_found"));
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: written.record.version }),
+        ).rejects.toMatchObject(rejection("not_found"));
         expect(await store.getRecord("tickets", "a")).toEqual(written.record);
+      });
+
+      it("deletes only when ifVersion matches and leaves a stale or missing id in place", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const created = await put(store, orders, "a", { status: "open" });
+        const kept = await put(store, orders, "b", { status: "kept" });
+        const replaced = await put(store, orders, "a", { status: "paid" });
+
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: created.record.version }),
+        ).rejects.toMatchObject(rejection("precondition_failed"));
+        await expect(store.deleteRecord("orders", "missing", { ifVersion: 1 })).rejects.toMatchObject(
+          rejection("precondition_failed"),
+        );
+        await expect(store.deleteRecord("orders", "a", { ifVersion: 0 })).rejects.toMatchObject(
+          rejection("precondition_failed"),
+        );
+        expect(await store.getRecord("orders", "a")).toEqual(replaced.record);
+        expect(await store.getRecord("orders", "b")).toEqual(kept.record);
+        expect(await store.getRecord("orders", "missing")).toBeNull();
+
+        expect(await store.deleteRecord("orders", "a", { ifVersion: replaced.record.version })).toBe(true);
+        expect(await store.getRecord("orders", "a")).toBeNull();
+        expect(await store.getRecord("orders", "b")).toEqual(kept.record);
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: replaced.record.version }),
+        ).rejects.toMatchObject(rejection("precondition_failed"));
+        expect(await store.deleteRecord("orders", "a")).toBe(false);
+
+        const recreated = await put(store, orders, "a", { status: "back" });
+
+        expect(recreated).toEqual({
+          created: true,
+          record: { id: "a", version: replaced.record.version + 1, data: { status: "back" } },
+        });
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: replaced.record.version }),
+        ).rejects.toMatchObject(rejection("precondition_failed"));
+        expect(await store.getRecord("orders", "a")).toEqual(recreated.record);
+      });
+
+      it("rejects a delete aimed at a collection revision that is no longer current", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const created = await put(store, orders, "a", { status: "open" });
+
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: 1, collectionRevision: orders.revision + 1 }),
+        ).rejects.toMatchObject(rejection("not_found"));
+        await expect(
+          store.deleteRecord("orders", "a", { collectionRevision: orders.revision + 1 }),
+        ).rejects.toMatchObject(rejection("not_found"));
+        await expect(
+          store.deleteRecord("orders", "a", { ifVersion: 1, collectionRevision: Number.NaN }),
+        ).rejects.toMatchObject(rejection("invalid_argument"));
+        expect(await store.getRecord("orders", "a")).toEqual(created.record);
+
+        expect(
+          await store.deleteRecord("orders", "a", { ifVersion: 1, collectionRevision: orders.revision }),
+        ).toBe(true);
+        expect(await store.getRecord("orders", "a")).toBeNull();
+      });
+
+      it("rejects a bad ifVersion or an unknown delete option and deletes nothing", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const created = await put(store, orders, "a", { status: "open" });
+        const hidden: DeleteRecordOptions = {};
+        const symbolic = { [Symbol("lane")]: true } as DeleteRecordOptions;
+
+        Object.defineProperty(hidden, "ttl", { value: 1, enumerable: false });
+
+        await expect(store.deleteRecord("orders", "a", { ifVersion: -1 })).rejects.toMatchObject(
+          rejection("invalid_argument"),
+        );
+        await expect(store.deleteRecord("orders", "a", { ifVersion: 1.5 })).rejects.toMatchObject(
+          rejection("invalid_argument"),
+        );
+        await expect(store.deleteRecord("orders", "a", { ttl: 1 } as DeleteRecordOptions)).rejects.toMatchObject(
+          rejection("invalid_argument"),
+        );
+        await expect(store.deleteRecord("orders", "a", hidden)).rejects.toMatchObject(rejection("invalid_argument"));
+        await expect(store.deleteRecord("orders", "a", symbolic)).rejects.toMatchObject(rejection("invalid_argument"));
+        await expect(store.deleteRecord("orders", "a", "1" as unknown as DeleteRecordOptions)).rejects.toMatchObject(
+          rejection("invalid_argument"),
+        );
+        expect(await store.getRecord("orders", "a")).toEqual(created.record);
+      });
+
+      it("keeps idempotency keys when a conditional delete removes the record or fails", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+        const key = { key: "kept", fingerprint: "open" };
+        const created = await put(store, orders, "a", { status: "open" }, { idempotency: key });
+
+        await expect(store.deleteRecord("orders", "a", { ifVersion: 0 })).rejects.toMatchObject(
+          rejection("precondition_failed"),
+        );
+        expect(await put(store, orders, "a", { status: "open" }, { idempotency: key })).toEqual(created);
+        expect(await store.getRecord("orders", "a")).toEqual(created.record);
+
+        expect(await store.deleteRecord("orders", "a", { ifVersion: created.record.version })).toBe(true);
+
+        const replayed = await put(store, orders, "a", { status: "open" }, { idempotency: key });
+
+        expect(replayed).toEqual(created);
+        expect(await store.getRecord("orders", "a")).toBeNull();
+      });
+
+      it("resolves a conditional delete raced with a put as one valid order", async () => {
+        const orders = await collection(store, "orders", { status: "string" });
+
+        await put(store, orders, "a", { status: "open" });
+
+        const attempts = await Promise.allSettled([
+          store.deleteRecord("orders", "a", { ifVersion: 1 }),
+          put(store, orders, "a", { status: "paid" }),
+        ]);
+        const [deleted, written] = attempts;
+
+        expect(written?.status).toBe("fulfilled");
+
+        if (written?.status !== "fulfilled") {
+          throw new Error("Expected the put to land.");
+        }
+
+        const stored = await store.getRecord("orders", "a");
+
+        expect(stored).toEqual(written.value.record);
+        expect(stored).toEqual({ id: "a", version: 2, data: { status: "paid" } });
+
+        if (deleted?.status === "fulfilled") {
+          expect(deleted.value).toBe(true);
+          expect(written.value.created).toBe(true);
+        } else {
+          expect(deleted?.status).toBe("rejected");
+
+          if (deleted?.status === "rejected") {
+            expect(deleted.reason).toBeInstanceOf(LamedError);
+            expect(deleted.reason).toMatchObject(rejection("precondition_failed"));
+          }
+
+          expect(written.value.created).toBe(false);
+        }
       });
     });
 

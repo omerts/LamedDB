@@ -10,6 +10,7 @@ import type {
   CollectionInfo,
   JsonObject,
   JsonValue,
+  DeleteOptions,
   ListResult,
   PutOptions,
   RecordEnvelope,
@@ -18,6 +19,7 @@ import {
   isPlainObject,
   parseAliasDeclarations,
   parseCollectionName,
+  parseDeleteOptions,
   parseFieldDeclarations,
   parsePutOptions,
   parseRecordId,
@@ -131,15 +133,18 @@ export class CollectionService {
     return record;
   }
 
-  async deleteRecord(name: string, id: string): Promise<void> {
+  async deleteRecord(name: string, id: string, options?: DeleteOptions): Promise<void> {
+    const deleteOptions = parseDeleteOptions(options);
     const collectionName = parseCollectionName(name);
     const recordId = parseRecordId(id);
 
     const route = this.open("deleteRecord", collectionName, ["getCollection"]);
+    const collection = await this.requireCollection(route, collectionName);
 
-    await this.requireCollection(route, collectionName);
-
-    const deleted = await requireMethod(route, "deleteRecord")(collectionName, recordId);
+    const deleted = await requireMethod(route, "deleteRecord")(collectionName, recordId, {
+      ...deleteOptions,
+      collectionRevision: collection.revision,
+    });
 
     if (!deleted) {
       throw new LamedError(

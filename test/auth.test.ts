@@ -294,6 +294,44 @@ describe("API key authentication", () => {
     await expect(started.db.admin.createCollection("tickets")).resolves.toMatchObject({ name: "tickets" });
   });
 
+  it("returns 401 for a conditional delete before the handler reads the precondition or the body", async () => {
+    const started = await startTestServer({ apiKeys: [API_KEY] });
+    const blocked = await startTestServer({ apiKeys: [API_KEY], store: explodingStore() });
+
+    running.push(started.server, blocked.server);
+
+    await started.db.admin.createCollection("orders", { fields: { status: "string" } });
+
+    const created = await started.db.collection("orders").put("ord_123", { status: "open" });
+    const url = `${started.server.url}/v1/collections/orders/records/ord_123`;
+    const headers = {
+      "content-type": "application/json",
+      "if-match": '"1"',
+      "if-none-match": "*",
+      "idempotency-key": "delete-ord-123",
+    };
+    const missing = await fetch(url, {
+      method: "DELETE",
+      headers,
+      body: JSON.stringify({ ifVersion: 1 }),
+    });
+    const wrong = await fetch(url, {
+      method: "DELETE",
+      headers: { ...headers, authorization: `Bearer ${OTHER_KEY}` },
+      body: JSON.stringify({ ifVersion: 1 }),
+    });
+    const malformed = await fetch(`${blocked.server.url}/v1/collections/orders/records/ord_123`, {
+      method: "DELETE",
+      headers: { "if-match": "*", "content-type": "application/json" },
+      body: "{not-json",
+    });
+
+    await expectUnauthenticated(missing, [API_KEY, OTHER_KEY]);
+    await expectUnauthenticated(wrong, [API_KEY, OTHER_KEY]);
+    await expectUnauthenticated(malformed, [API_KEY]);
+    await expect(started.db.collection("orders").get("ord_123")).resolves.toEqual(created);
+  });
+
   it("rejects a malformed request target without logging an internal error", async () => {
     const started = await startTestServer({ apiKeys: [API_KEY] });
 

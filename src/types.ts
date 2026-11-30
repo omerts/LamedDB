@@ -31,6 +31,14 @@ export interface RecordEnvelope {
   data: JsonObject;
 }
 
+export interface DeleteOptions {
+  /**
+   * Delete the record only when its current version is this value.
+   * On the wire this is `If-Match: "<version>"`.
+   */
+  ifVersion?: number;
+}
+
 export interface PutOptions {
   /**
    * Fail when the record id already exists.

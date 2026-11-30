@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Synthetic check for a running LamedDB. It does a real round trip: create a
 // temporary collection, write two records, find the expected one with a filtered
-// list, prove a nonmatching filter returns nothing, read the record back, then
-// delete the collection. A homepage-style 200 is not enough.
+// list, prove a nonmatching filter returns nothing, read the record back, prove
+// a stale If-Match delete is rejected, prove If-None-Match and Idempotency-Key
+// are rejected on record delete, delete the record with a matching If-Match,
+// then delete the collection. A homepage-style 200 is not enough.
 //
 // The collection name is unique to this process. Cleanup runs only after this
 // process created the collection, so a failed create cannot delete another
@@ -57,8 +59,8 @@ function noteFailure(message) {
   failure = failure === null ? next : new Error(`${failure.message}; ${next.message}`);
 }
 
-async function call(method, path, { body, auth = true } = {}) {
-  const headers = {};
+async function call(method, path, { body, auth = true, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
 
   if (auth) {
     headers.authorization = `Bearer ${apiKey}`;
@@ -140,11 +142,62 @@ async function run() {
     fail(`negative filter: expected 0 records with status "${excludedStatus}", got ${Array.isArray(excludedRecords) ? excludedRecords.length : "no records array"}`);
   }
 
-  const read = await call("GET", `/v1/collections/${collection}/records/${recordId}`);
+  const recordPath = `/v1/collections/${collection}/records/${recordId}`;
+  const read = await call("GET", recordPath);
   expectStatusCode("get record", read, 200);
 
-  if (read.json?.version !== 1 || read.json?.data?.status !== written.status) {
+  const version = read.json?.version;
+
+  if (version !== 1 || read.json?.data?.status !== written.status) {
     fail("get record: version or data does not match what was written");
+  }
+
+  const stale = await call("DELETE", recordPath, { headers: { "if-match": `"${version + 1}"` } });
+  expectStatusCode("stale if-match delete", stale, 412);
+
+  if (stale.json?.error?.code !== "precondition_failed") {
+    fail("stale if-match delete: expected error code precondition_failed");
+  }
+
+  const afterStale = await call("GET", recordPath);
+  expectStatusCode("record after stale delete", afterStale, 200);
+
+  if (afterStale.json?.version !== version || afterStale.json?.data?.status !== written.status) {
+    fail("stale if-match delete removed or changed the record");
+  }
+
+  const ifNone = await call("DELETE", recordPath, { headers: { "if-none-match": "*" } });
+  expectStatusCode("if-none-match delete", ifNone, 400);
+
+  if (ifNone.json?.error?.code !== "invalid_argument") {
+    fail("if-none-match delete: expected error code invalid_argument");
+  }
+
+  const idempotent = await call("DELETE", recordPath, { headers: { "idempotency-key": "synthetic-delete" } });
+  expectStatusCode("idempotency-key delete", idempotent, 400);
+
+  if (idempotent.json?.error?.code !== "invalid_argument") {
+    fail("idempotency-key delete: expected error code invalid_argument");
+  }
+
+  const afterRejected = await call("GET", recordPath);
+  expectStatusCode("record after rejected deletes", afterRejected, 200);
+
+  if (afterRejected.json?.version !== version || afterRejected.json?.data?.status !== written.status) {
+    fail("rejected delete headers changed the record");
+  }
+
+  const removed = await call("DELETE", recordPath, { headers: { "if-match": `"${version}"` } });
+  expectStatusCode("matching if-match delete", removed, 204);
+
+  const gone = await call("GET", recordPath);
+  expectStatusCode("record after matching delete", gone, 404);
+
+  const otherRecord = await call("GET", `/v1/collections/${collection}/records/${otherId}`);
+  expectStatusCode("other record after conditional delete", otherRecord, 200);
+
+  if (otherRecord.json?.data?.status !== other.status) {
+    fail("conditional delete removed the other record");
   }
 }
 
@@ -177,4 +230,4 @@ if (failure !== null) {
   process.exit(1);
 }
 
-console.log(`synthetic-check PASS ${new Date().toISOString()} ${elapsed}ms collection=${collection}: create, put, filtered list, get, cleanup all as expected`);
+console.log(`synthetic-check PASS ${new Date().toISOString()} ${elapsed}ms collection=${collection}: create, put, filtered list, get, conditional delete, cleanup all as expected`);

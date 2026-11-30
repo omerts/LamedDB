@@ -687,7 +687,7 @@ describe("deleting a collection drops its keys", () => {
       getCollection: (name) => store.getCollection(name),
       deleteCollection: (name) => store.deleteCollection(name),
       getRecord: (collection, id) => store.getRecord(collection, id),
-      deleteRecord: (collection, id) => store.deleteRecord(collection, id),
+      deleteRecord: (collection, id, options) => store.deleteRecord(collection, id, options),
       listRecords: (input) => store.listRecords(input),
       aggregateRecords: (input) => store.aggregateRecords(input),
       async putRecord(input) {
@@ -751,6 +751,65 @@ describe("deleting a collection drops its keys", () => {
       message: "Collection revision must be a non-negative safe integer.",
     });
     await expect(store.getRecord("orders", "ord_123")).resolves.toBeNull();
+  });
+
+  it("does not delete a record in a collection that replaced the one that was read", async () => {
+    const store = new MemoryStore();
+    let replaced = false;
+    const racing: Store = {
+      createCollection: (name, fields) => store.createCollection(name, fields),
+      getCollection: (name) => store.getCollection(name),
+      deleteCollection: (name) => store.deleteCollection(name),
+      getRecord: (collection, id) => store.getRecord(collection, id),
+      listRecords: (input) => store.listRecords(input),
+      aggregateRecords: (input) => store.aggregateRecords(input),
+      putRecord: (input) => store.putRecord(input),
+      async deleteRecord(collection, id, options) {
+        if (collection === "orders" && !replaced) {
+          replaced = true;
+          await store.deleteCollection(collection);
+          await store.createCollection(collection, { status: "string" });
+
+          const current = await store.getCollection(collection);
+
+          if (!current) {
+            throw new Error("expected the replacement collection");
+          }
+
+          await store.putRecord({
+            collection,
+            id,
+            data: { status: "new" },
+            createOnly: false,
+            collectionRevision: current.revision,
+          });
+        }
+
+        return store.deleteRecord(collection, id, options);
+      },
+    };
+    const service = new CollectionService(racing);
+
+    await service.createCollection("orders", { fields: { status: "string" } });
+    await service.createCollection("tickets", { fields: { status: "string" } });
+    await service.putRecord("orders", "ord_123", { status: "open" });
+    await service.putRecord("tickets", "t_1", { status: "open" });
+
+    await expect(service.deleteRecord("orders", "ord_123", { ifVersion: 1 })).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+      message: 'Collection "orders" was replaced before the write.',
+    });
+    await expect(service.getRecord("orders", "ord_123")).resolves.toEqual({
+      id: "ord_123",
+      version: 1,
+      data: { status: "new" },
+    });
+    await expect(service.getRecord("tickets", "t_1")).resolves.toEqual({
+      id: "t_1",
+      version: 1,
+      data: { status: "open" },
+    });
   });
 });
 
