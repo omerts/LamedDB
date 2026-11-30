@@ -18,7 +18,7 @@ npm run build
 npm run dev
 ```
 
-- `npm test` runs `vitest run` (`vitest.config.ts`, included files `test/**/*.test.ts`), then `tsx test/split-suite-runner.ts`, then `node --test scripts/readiness.test.mjs`.
+- `npm test` runs `vitest run` (`vitest.config.ts`, included files `test/**/*.test.ts`), then `tsx test/split-suite-runner.ts`, then `node --test scripts/readiness.test.mjs scripts/factory-trigger.test.mjs`.
 - The HTTP, SDK, and MCP suite goes through the registry, catalog, and router. `LAMEDDB_TEST_ENGINE` selects the registered engine. Unset or blank is `memory`, including when `LAMEDDB_TEST_DATABASE_URL` is set. An explicit `memory` stays on the in-memory engine. `postgres` registers PostgreSQL and requires that URL. Any other value fails the run with `Unknown LAMEDDB_TEST_ENGINE` and does not fall back to memory. `postgres` without `LAMEDDB_TEST_DATABASE_URL` skips that run and prints the skip; a targeted Vitest file in that mode does not exit successfully with zero tests. The readiness workflow sets `LAMEDDB_TEST_ENGINE=postgres` on the test step so CI runs the contract and the suite on PostgreSQL.
 - `LAMEDDB_TEST_LAYOUT=split` registers two instances of the selected engine. Each collection belongs to one of them, and `orders` is not the catalog default. `npm test` runs the suite in the single-engine layout and again in that split layout. The store contract runs through the router in `test/routed.contract.test.ts` for `MemoryStore` always. The PostgreSQL contract and the PostgreSQL HTTP switch run only when the selected engine is `postgres` and `LAMEDDB_TEST_DATABASE_URL` is set. Otherwise they skip with a message.
 - `npm run typecheck` runs `tsc -p tsconfig.test.json --noEmit` and covers `src/**/*.ts` and `test/**/*.ts`.
@@ -90,3 +90,13 @@ Apply this to every task. Use Qodo Reviewer on uncommitted changes (staged and u
 - For a PR, the latest completed Qodo review must cover the latest commit.
 - Before any merge, run the pre-merge Qodo findings check (`npm run check:qodo-findings -- --pr-url <pull request url>`, or the same check on JSON from `qodo read pr-review-session findings --pr-url <url> --extended --json` via `--file` or stdin). Do not merge while any High or Medium finding is open. Each one must be fixed or rejected with verified evidence on the pull request. The check does not dismiss findings, lower severities, or replace the other readiness gates or a human merge approval.
 - Report the task as NOT DONE, with the blocker and what is needed, if a valid High or Medium finding is unresolved, checks or review are incomplete, or the loop stalls.
+
+## Factory
+
+Opening an issue starts the factory. `.github/workflows/factory.yml` is the trigger. A new issue starts a coding agent, and a schedule picks up an open issue that was not started.
+
+The issue author must be the repository owner (omerts) or a collaborator. A pull request does not start a run. An issue labeled `needs-help`, `wontfix`, `invalid`, `duplicate`, or `question` does not start a run. An issue that already has a linked pull request does not start a run. The issue does not need an assignee, and it does not need a ready label. The workflow does not assign the issue.
+
+The agent implements the issue. It follows this file and the product plans in `docs/proposal.md` and `docs/multi-engine-plan.md`. It runs the tests, then the Qodo review, and then opens a pull request. It does not comment on the issue or the pull request, it does not merge, and it does not post `/review`.
+
+Merging stays a later step. That step needs green CI on the head, a completed Qodo review of that commit, and a clean High/Medium findings check.

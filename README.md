@@ -314,6 +314,10 @@ after = page.nextPosition;
 
 **Errors.** `401` without a key, before the query or a body is read. `404` for a missing collection. `405` with `Allow: GET` for other methods. `400` for an unknown query parameter, a bad `limit`, a malformed or not-yet-committed `after`, a body, `If-Match`, `If-None-Match`, or `Idempotency-Key`. `410` `position_expired` when `after` is no longer available.
 
+## Factory
+
+Opening an issue starts a coding agent. The agent implements the issue, runs the tests, and runs the Qodo review, then opens a pull request. A scheduled run picks up an open issue that was not started. The author must be the repository owner or a collaborator. Merging stays a later step, after the pull request is green and the Qodo review of that commit is clean.
+
 ## Not in this slice
 
 Idempotency for collection creation, event emit, consumer acknowledgements, push and long-poll delivery, the seven-day replay window, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create, collection read, and record get is rejected. `Idempotency-Key` on create, collection read, record get, and delete is rejected. `If-None-Match` on collection read, record get, and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`, and `after` and `limit` on `GET /v1/collections/{name}/changes`. A request body on get or delete is rejected. Those inputs are not silently ignored. The change log is not exposed through the MCP tool.
