@@ -29,8 +29,6 @@ const listenOptions: ListenOptions = { port, host, apiKeys, service: backend.ser
 try {
   const running = await listen(listenOptions);
 
-  console.log(`LamedDB listening on ${running.url}`);
-
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
       void running
@@ -41,6 +39,8 @@ try {
         });
     });
   }
+
+  console.log(`LamedDB listening on ${running.url}`);
 } catch (error) {
   await backend.close();
 
