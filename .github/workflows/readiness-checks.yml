@@ -75,6 +75,7 @@ jobs:
         env:
           GITHUB_TOKEN: ""
           LAMEDDB_TEST_DATABASE_URL: postgres://lamed:lamed@127.0.0.1:5432/lamed
+          LAMEDDB_TEST_ENGINE: postgres
         run: npm test
 
       - name: Require check outcomes

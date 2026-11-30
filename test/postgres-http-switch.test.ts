@@ -5,8 +5,10 @@ import { describe, expect, it } from "vitest";
 
 import { MemoryStore } from "../src/index.js";
 import { startTestServer } from "./helpers.js";
+import { conformancePlan } from "./test-engine.js";
 
-const databaseUrl = configuredDatabaseUrl(process.env.LAMEDDB_TEST_DATABASE_URL);
+const plan = conformancePlan(process.env);
+const postgresUrl = plan.engine === "postgres" ? plan.databaseUrl : undefined;
 
 describe("HTTP test server store", () => {
   it("keeps a store the caller passed", async () => {
@@ -23,12 +25,17 @@ describe("HTTP test server store", () => {
     }
   });
 
-  if (databaseUrl === undefined) {
-    console.info("Skipping PostgreSQL HTTP switch: LAMEDDB_TEST_DATABASE_URL is not set.");
+  if (postgresUrl === undefined) {
+    const reason =
+      plan.engine === "postgres"
+        ? "Skipping PostgreSQL HTTP switch: LAMEDDB_TEST_DATABASE_URL is not set."
+        : "Skipping PostgreSQL HTTP switch: LAMEDDB_TEST_ENGINE is not postgres.";
 
-    it.skip("runs the default test server on PostgreSQL when LAMEDDB_TEST_DATABASE_URL is set", () => {});
+    process.stdout.write(`${reason}\n`);
+
+    it.skip("runs the default test server on PostgreSQL when the engine is postgres and LAMEDDB_TEST_DATABASE_URL is set", () => {});
   } else {
-    const url = databaseUrl;
+    const url = postgresUrl;
 
     it("writes the default test server to PostgreSQL and drops that schema on close", async () => {
       const id = `rec_${randomBytes(8).toString("hex")}`;
@@ -89,10 +96,3 @@ async function schemasHolding(pool: Pool, id: string): Promise<string[]> {
   return found;
 }
 
-function configuredDatabaseUrl(value: string | undefined): string | undefined {
-  if (value === undefined || value.trim() === "") {
-    return undefined;
-  }
-
-  return value.trim();
-}

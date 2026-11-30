@@ -18,7 +18,9 @@ npm run build
 npm run dev
 ```
 
-- `npm test` runs `vitest run` (`vitest.config.ts`, included files `test/**/*.test.ts`).
+- `npm test` runs `vitest run` (`vitest.config.ts`, included files `test/**/*.test.ts`), then `tsx test/split-suite-runner.ts`, then `node --test scripts/readiness.test.mjs`.
+- The HTTP, SDK, and MCP suite goes through the registry, catalog, and router. `LAMEDDB_TEST_ENGINE` selects the registered engine. Unset or blank is `memory`, including when `LAMEDDB_TEST_DATABASE_URL` is set. An explicit `memory` stays on the in-memory engine. `postgres` registers PostgreSQL and requires that URL. Any other value fails the run with `Unknown LAMEDDB_TEST_ENGINE` and does not fall back to memory. `postgres` without `LAMEDDB_TEST_DATABASE_URL` skips that run and prints the skip; a targeted Vitest file in that mode does not exit successfully with zero tests. The readiness workflow sets `LAMEDDB_TEST_ENGINE=postgres` on the test step so CI runs the contract and the suite on PostgreSQL.
+- `LAMEDDB_TEST_LAYOUT=split` registers two instances of the selected engine. Each collection belongs to one of them, and `orders` is not the catalog default. `npm test` runs the suite in the single-engine layout and again in that split layout. The store contract runs through the router in `test/routed.contract.test.ts` for `MemoryStore` always. The PostgreSQL contract and the PostgreSQL HTTP switch run only when the selected engine is `postgres` and `LAMEDDB_TEST_DATABASE_URL` is set. Otherwise they skip with a message.
 - `npm run typecheck` runs `tsc -p tsconfig.test.json --noEmit` and covers `src/**/*.ts` and `test/**/*.ts`.
 - `npm run build` runs `tsc -p tsconfig.json` and writes `dist/` from `src/**/*.ts`.
 - `npm run dev` runs `tsx src/cli.ts` and listens on `http://127.0.0.1:8080`. `HOST` and `PORT` override the bind address (`src/cli.ts`; default host `127.0.0.1`, default port `8080`).
