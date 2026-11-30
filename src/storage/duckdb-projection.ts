@@ -429,44 +429,51 @@ export class DuckDbProjection {
       throw new RouteFallback(true);
     }
 
-    let tail;
-
-    try {
-      tail = await this.authority.readChangeTail(name, collectionRevision, applied, {
-        maxKeys: this.maxTailKeys,
-        maxBytes: this.maxTailBytes,
-      });
-    } catch (error) {
-      if (error instanceof LamedError && (error.code === "position_expired" || error.code === "invalid_argument")) {
-        throw new RouteFallback(true);
-      }
-
-      throw error;
-    }
-
-    if (tail.status === "over-budget") {
-      throw new RouteFallback(true);
-    }
-
-    const live = await this.authority.getCollection(name);
-
-    if (live === null || live.revision !== collectionRevision) {
-      throw new RouteFallback(true);
-    }
-
     const file = this.parquetPath(manifest);
 
     this.hold(file);
 
-    return {
-      file,
-      fields: live.fields,
-      keys: tail.keys,
-      release: async () => {
-        this.release(file);
-        await this.sweep();
-      },
-    };
+    try {
+      let tail;
+
+      try {
+        tail = await this.authority.readChangeTail(name, collectionRevision, applied, {
+          maxKeys: this.maxTailKeys,
+          maxBytes: this.maxTailBytes,
+        });
+      } catch (error) {
+        if (error instanceof LamedError && (error.code === "position_expired" || error.code === "invalid_argument")) {
+          throw new RouteFallback(true);
+        }
+
+        throw error;
+      }
+
+      if (tail.status === "over-budget") {
+        throw new RouteFallback(true);
+      }
+
+      const live = await this.authority.getCollection(name);
+
+      if (live === null || live.revision !== collectionRevision) {
+        throw new RouteFallback(true);
+      }
+
+      return {
+        file,
+        fields: live.fields,
+        keys: tail.keys,
+        release: async () => {
+          this.release(file);
+          await this.sweep();
+        },
+      };
+    } catch (error) {
+      this.release(file);
+      await this.sweep();
+
+      throw error;
+    }
   }
 
   private async reconcilePrepared(

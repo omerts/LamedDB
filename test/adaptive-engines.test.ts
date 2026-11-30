@@ -182,6 +182,7 @@ describe("adaptive postgres and duckdb", () => {
 
       await fixture.db.collection("orders").put("ord_new", row("paid", 3, LATER));
       await memory.db.collection("orders").put("ord_new", row("paid", 3, LATER));
+      await fixture.planner.idle();
       expect(await fixture.db.collection("orders").aggregate(rangeAggregate())).toEqual(
         await memory.db.collection("orders").aggregate(rangeAggregate()),
       );
@@ -189,6 +190,7 @@ describe("adaptive postgres and duckdb", () => {
 
       await fixture.db.collection("orders").delete("ord_paid");
       await memory.db.collection("orders").delete("ord_paid");
+      await fixture.planner.idle();
       expect(await fixture.db.collection("orders").aggregate(rangeAggregate())).toEqual(
         await memory.db.collection("orders").aggregate(rangeAggregate()),
       );
