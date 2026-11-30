@@ -1,10 +1,12 @@
+import { RouteFallback } from "../engine/route-fallback.js";
 import { Router, routerForStore, type ResolvedRoute } from "../engine/router.js";
 import type { EngineOperation, EngineStore } from "../engine/registry.js";
+import type { UsageEvent, UsageFilter } from "../engine/usage.js";
 import { LamedError } from "../errors.js";
 import { parseAggregateBody, parseAggregateQuery } from "./aggregate-query.js";
 import { encodeChangePosition, parseChangeQuery } from "./change-query.js";
 import { encodeCursor, parseListQuery } from "./list-query.js";
-import { fieldValue } from "../storage/query.js";
+import { fieldValue, type RecordFilter } from "../storage/query.js";
 import type { CollectionState, IdempotentPut, Store } from "../storage/store.js";
 import type {
   AggregateResult,
@@ -37,9 +39,11 @@ export interface PutOutcome {
 /** Debug hook for the route a use case pinned. It is not part of the HTTP response. */
 export interface CollectionServiceOptions {
   onRoute?: (route: ResolvedRoute) => void;
+  /** Called after a successful read or write, and when a derived read falls back. Not part of the HTTP response. */
+  observe?: (event: UsageEvent) => void;
 }
 
-const SERVICE_OPTION_FIELDS = new Set(["onRoute"]);
+const SERVICE_OPTION_FIELDS = new Set(["onRoute", "observe"]);
 
 /**
  * Collection use cases shared by HTTP and any later in-process entry point.
@@ -52,6 +56,8 @@ export class CollectionService {
 
   private readonly onRoute: ((route: ResolvedRoute) => void) | undefined;
 
+  private readonly observe: ((event: UsageEvent) => void) | undefined;
+
   constructor(backend: Store | Router, options?: CollectionServiceOptions) {
     const parsed = parseServiceOptions(options);
 
@@ -62,6 +68,7 @@ export class CollectionService {
     }
 
     this.onRoute = parsed.onRoute;
+    this.observe = parsed.observe;
   }
 
   async createCollection(
@@ -102,6 +109,8 @@ export class CollectionService {
     if (!deleted) {
       throw new LamedError("not_found", `Collection "${collectionName}" does not exist.`);
     }
+
+    this.observe?.({ kind: "deleteCollection", collection: collectionName });
   }
 
   async putRecord(
@@ -120,7 +129,7 @@ export class CollectionService {
     const document = validateDocument(data, collection.fields);
     const idempotency = idempotentPut(putOptions, recordId, document);
 
-    return requireMethod(route, "putRecord")({
+    const written = await requireMethod(route, "putRecord")({
       collection: collectionName,
       id: recordId,
       data: document,
@@ -129,6 +138,10 @@ export class CollectionService {
       ...(putOptions.ifVersion !== undefined ? { ifVersion: putOptions.ifVersion } : {}),
       ...(idempotency !== undefined ? { idempotency } : {}),
     });
+
+    this.observe?.({ kind: "write", collection: collectionName });
+
+    return written;
   }
 
   async getRecord(name: string, id: string): Promise<RecordEnvelope> {
@@ -170,6 +183,8 @@ export class CollectionService {
         `Record "${recordId}" was not found in collection "${collectionName}".`,
       );
     }
+
+    this.observe?.({ kind: "write", collection: collectionName });
   }
 
   /**
@@ -179,10 +194,40 @@ export class CollectionService {
    */
   async listRecords(name: string, options?: unknown): Promise<ListResult> {
     const collectionName = parseCollectionName(name);
+    const route = this.readRoute("listRecords", collectionName);
 
-    const route = this.open("listRecords", collectionName, ["getCollection"]);
-    const collection = await this.requireCollection(route, collectionName);
+    try {
+      return await this.finishList(route, collectionName, options);
+    } catch (error) {
+      if (!(error instanceof RouteFallback) || !routeUsesDerivedEngine(route)) {
+        throw error;
+      }
+
+      if (error.refresh) {
+        this.observe?.({ kind: "fallback", collection: collectionName });
+      }
+    }
+
+    return this.finishList(this.open("listRecords", collectionName, ["getCollection"], false), collectionName, options);
+  }
+
+  private async finishList(route: ResolvedRoute, collectionName: string, options: unknown): Promise<ListResult> {
+    const found = await requireMethod(route, "getCollection")(collectionName);
+
+    if (!found) {
+      this.onRoute?.(route);
+
+      throw new LamedError("not_found", `Collection "${collectionName}" does not exist.`);
+    }
+
+    const collection = found;
     const query = parseListQuery(options, collection);
+
+    if (routeUsesDerivedEngine(route) && !representationCovers(route, collection, referencedFields(query.filters, [query.sort.field]), true)) {
+      throw new RouteFallback();
+    }
+
+    this.onRoute?.(route);
 
     const page = await requireMethod(route, "listRecords")({
       collection: collectionName,
@@ -192,6 +237,14 @@ export class CollectionService {
       limit: query.limit,
       ...(query.after !== undefined ? { after: query.after } : {}),
     });
+
+    this.observe?.({
+      kind: "list",
+      collection: collectionName,
+      filters: usageFilters(query.filters),
+      sortField: query.sort.field,
+    });
+
     const last = page.records[page.records.length - 1];
 
     return {
@@ -212,16 +265,57 @@ export class CollectionService {
 
     parseAggregateBody(query);
 
-    const route = this.open("aggregateRecords", collectionName, ["getCollection"]);
-    const collection = await this.requireCollection(route, collectionName);
-    const parsed = parseAggregateQuery(query, collection);
+    const route = this.readRoute("aggregateRecords", collectionName);
 
-    return requireMethod(route, "aggregateRecords")({
+    try {
+      return await this.finishAggregate(route, collectionName, query);
+    } catch (error) {
+      if (!(error instanceof RouteFallback) || !routeUsesDerivedEngine(route)) {
+        throw error;
+      }
+
+      if (error.refresh) {
+        this.observe?.({ kind: "fallback", collection: collectionName });
+      }
+    }
+
+    return this.finishAggregate(this.open("aggregateRecords", collectionName, ["getCollection"], false), collectionName, query);
+  }
+
+  private async finishAggregate(route: ResolvedRoute, collectionName: string, query: unknown): Promise<AggregateResult> {
+    const found = await requireMethod(route, "getCollection")(collectionName);
+
+    if (!found) {
+      this.onRoute?.(route);
+
+      throw new LamedError("not_found", `Collection "${collectionName}" does not exist.`);
+    }
+
+    const collection = found;
+    const parsed = parseAggregateQuery(query, collection);
+    const aggregateFields = parsed.aggregates.flatMap((spec) => (spec.field === undefined ? [] : [spec.field]));
+
+    if (routeUsesDerivedEngine(route) && !representationCovers(route, collection, referencedFields(parsed.filters, aggregateFields), false)) {
+      throw new RouteFallback();
+    }
+
+    this.onRoute?.(route);
+
+    const result = await requireMethod(route, "aggregateRecords")({
       collection: collectionName,
       collectionRevision: collection.revision,
       filters: parsed.filters,
       aggregates: parsed.aggregates,
     });
+
+    this.observe?.({
+      kind: "aggregate",
+      collection: collectionName,
+      filters: usageFilters(parsed.filters),
+      aggregateFields,
+    });
+
+    return result;
   }
 
   /**
@@ -254,10 +348,31 @@ export class CollectionService {
     };
   }
 
+  /** One `resolveRead` result. Coverage and the scan stay on this route. */
+  private readRoute(operation: "listRecords" | "aggregateRecords", collection: string): ResolvedRoute {
+    const route = this.router.resolveRead({
+      operation,
+      collection,
+      scope: "default",
+      consistency: "strong",
+    });
+
+    for (const required of [operation, "getCollection"] as const) {
+      if (!route.operations.includes(required)) {
+        throw new LamedError("internal", `No qualified route for operation "${required}".`, {
+          operation: required,
+        });
+      }
+    }
+
+    return route;
+  }
+
   private open(
     operation: EngineOperation,
     collection: string,
     also: readonly EngineOperation[] = [],
+    notify = true,
   ): ResolvedRoute {
     const route = this.router.resolve({
       operation,
@@ -274,7 +389,9 @@ export class CollectionService {
       }
     }
 
-    this.onRoute?.(route);
+    if (notify) {
+      this.onRoute?.(route);
+    }
 
     return route;
   }
@@ -337,11 +454,90 @@ function parseServiceOptions(options: unknown): CollectionServiceOptions {
     throw new LamedError("invalid_argument", "onRoute must be a function.", { parameter: "onRoute" });
   }
 
-  if (typeof options.onRoute !== "function") {
-    return {};
+  if (options.observe !== undefined && typeof options.observe !== "function") {
+    throw new LamedError("invalid_argument", "observe must be a function.", { parameter: "observe" });
   }
 
-  return { onRoute: options.onRoute as (route: ResolvedRoute) => void };
+  const parsed: CollectionServiceOptions = {};
+
+  if (typeof options.onRoute === "function") {
+    parsed.onRoute = options.onRoute as (route: ResolvedRoute) => void;
+  }
+
+  if (typeof options.observe === "function") {
+    parsed.observe = options.observe as (event: UsageEvent) => void;
+  }
+
+  return parsed;
+}
+
+function routeUsesDerivedEngine(route: ResolvedRoute): boolean {
+  return route.representations.some((representation) => {
+    return representation.engine === route.engineId && representation.collection === route.collection;
+  });
+}
+
+function representationCovers(
+  route: ResolvedRoute,
+  collection: CollectionState,
+  referenced: readonly string[],
+  fullRecord: boolean,
+): boolean {
+  const representation = route.representations.find((candidate) => {
+    return (
+      candidate.engine === route.engineId &&
+      candidate.collection === collection.name &&
+      candidate.schemaVersion === collection.revision &&
+      candidate.appliedPosition !== undefined &&
+      candidate.manifestVersion !== undefined
+    );
+  });
+
+  if (representation === undefined) {
+    return false;
+  }
+
+  const required = new Set<string>();
+
+  if (fullRecord) {
+    for (const field of Object.keys(collection.fields)) {
+      required.add(field);
+    }
+  }
+
+  for (const field of referenced) {
+    if (field !== "id") {
+      required.add(field);
+    }
+  }
+
+  for (const field of required) {
+    if (!representation.fields.includes(field)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function referencedFields(filters: readonly RecordFilter[], extra: readonly string[]): string[] {
+  const names: string[] = [];
+
+  for (const field of [...filters.map((filter) => filter.field), ...extra]) {
+    if (!names.includes(field)) {
+      names.push(field);
+    }
+  }
+
+  return names;
+}
+
+function usageFilters(filters: readonly RecordFilter[]): UsageFilter[] {
+  return filters.map((filter) => ({
+    field: filter.field,
+    op: filter.op,
+    scalar: typeof filter.value === "string" || (typeof filter.value === "number" && Number.isSafeInteger(filter.value)),
+  }));
 }
 
 function optionName(key: string | symbol): string {

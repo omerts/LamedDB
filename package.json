@@ -17,7 +17,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/cli.ts",
-    "start": "node dist/cli.js",
+    "start": "node scripts/start.mjs",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "vitest run && tsx test/split-suite-runner.ts && node --test scripts/readiness.test.mjs scripts/factory-trigger.test.mjs",
     "check:qodo-findings": "tsx scripts/check-qodo-findings.ts",
@@ -33,6 +33,9 @@
     "vitest": "^5.1.1"
   },
   "dependencies": {
+    "@duckdb/node-api": "^2.0.1-r.1",
+    "@electric-sql/pglite": "^0.6.1",
+    "@electric-sql/pglite-socket": "^0.3.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "pg": "^8.23.1",
     "zod": "^4.6.7"

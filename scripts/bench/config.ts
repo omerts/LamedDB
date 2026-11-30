@@ -116,7 +116,8 @@ export function spawnLayouts(databaseUrl: string | undefined): LayoutSpec[] {
       name: "memory",
       run: true,
       placement: "none",
-      placementNote: "In-memory store through the router. This server is started without LAMEDDB_DATABASE_URL.",
+      placementNote:
+        "In-memory store through the router. This server is started with LAMEDDB_ENGINE=memory and without LAMEDDB_DATABASE_URL.",
     },
     databaseUrl === undefined ? skippedPostgres("LAMEDDB_DATABASE_URL is not set") : runningPostgres(databaseUrl),
   ];
@@ -149,6 +150,7 @@ export function serverEnvironment(
   delete env.LAMEDDB_DATABASE_URL;
   delete env.LAMEDDB_URL;
   delete env.LAMEDDB_API_KEY;
+  delete env.LAMEDDB_ENGINE;
   env.LAMEDDB_API_KEYS = options.apiKey;
   env.HOST = "127.0.0.1";
   env.PORT = String(options.port);
@@ -159,7 +161,10 @@ export function serverEnvironment(
       throw new BenchConfigError("benchmark: refusing to start the PostgreSQL layout without LAMEDDB_DATABASE_URL");
     }
 
+    env.LAMEDDB_ENGINE = "postgres";
     env.LAMEDDB_DATABASE_URL = options.databaseUrl;
+  } else {
+    env.LAMEDDB_ENGINE = "memory";
   }
 
   assertLayoutEnv(layout, env);
@@ -173,6 +178,10 @@ export function assertLayoutEnv(layout: LayoutName, env: Env): void {
 
   if (layout === "memory" && hasDatabase) {
     throw new BenchConfigError("benchmark: refusing to report a memory run that has LAMEDDB_DATABASE_URL set");
+  }
+
+  if (layout === "memory" && env.LAMEDDB_ENGINE !== "memory") {
+    throw new BenchConfigError("benchmark: refusing to report a memory run that is not LAMEDDB_ENGINE=memory");
   }
 
   if (layout === "postgres" && !hasDatabase) {

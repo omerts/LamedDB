@@ -6,7 +6,7 @@ LamedDB is a cloud-native database that adapts how it stores, serves, and stream
 
 The pilot is a TypeScript SDK and HTTP API for single-region workflows such as orders, tickets, and activity.
 
-Data is stored behind a `Store` interface. Set `LAMEDDB_DATABASE_URL` to keep collections, records, and the idempotency retry window in PostgreSQL across restarts. Every request needs an API key. The server binds to `127.0.0.1` unless `HOST` is set, and it refuses to start when `LAMEDDB_API_KEYS` is missing.
+Data is stored behind a `Store` interface. `LAMEDDB_API_KEYS=... npm run dev` starts a local PostgreSQL and keeps collections, records, and the idempotency retry window on disk. Set `LAMEDDB_DATABASE_URL` to use a PostgreSQL you already run. Set `LAMEDDB_ENGINE=memory` to keep data in memory for that process. Every request needs an API key. The server binds to `127.0.0.1` unless `HOST` is set, and it refuses to start when `LAMEDDB_API_KEYS` is missing.
 
 ## Requirements
 
@@ -40,11 +40,13 @@ Set `LAMEDDB_API_KEYS` to one or more comma-separated API keys before starting t
 
 `GET /health` is the one route that needs no key. It returns `200` with `{"status":"ok"}` and nothing else, so load balancers and uptime checks can call it. `/health` rejects `If-Match`, `If-None-Match`, `Idempotency-Key`, a query parameter and a request body with `400`. Any other method on `/health` needs a key and returns `405`.
 
-`npm run build` writes `dist/`. `npm start` runs the compiled server and requires the same `LAMEDDB_API_KEYS`.
+`npm run build` writes `dist/`. `npm start` rebuilds `dist/` when a source file, `tsconfig.json`, or a missing compiled module is newer than its output, then runs the compiled server. It requires the same `LAMEDDB_API_KEYS`. When TypeScript is not installed it runs the existing `dist/` and fails only when that build is missing. Stopping `npm start` stops the server.
 
 ## PostgreSQL
 
-Leave `LAMEDDB_DATABASE_URL` unset to keep the in-memory store. Set it to a PostgreSQL connection URL to keep collections, records, and the idempotency retry window after a restart. The server runs an idempotent migration on startup. The URL is never logged and is never included in an error.
+Leave `LAMEDDB_DATABASE_URL` unset. The server starts a local PostgreSQL and stores it under `LAMEDDB_DATA_DIR`, or `~/.lameddb` when that is unset. Set `LAMEDDB_DATABASE_URL` to a PostgreSQL connection URL when you want to use a database you already run. The server runs an idempotent migration on startup. The URL is never logged and is never included in an error. `LAMEDDB_ENGINE=memory` skips PostgreSQL and keeps the in-memory store.
+
+Repeated equality filters on a declared field create an index on that PostgreSQL table. Repeated scans and range aggregates build a Parquet projection and can be answered by DuckDB, including writes committed after the projection, while point reads and writes stay on PostgreSQL. The HTTP and SDK calls do not change. Set `LAMEDDB_PLANNER_WINDOW_MS`, `LAMEDDB_PLANNER_MIN_COUNT`, and `LAMEDDB_PLANNER_COOLDOWN_MS` to change how quickly that happens. The defaults are 60 seconds, 3 matching requests in each of two windows, and one hour between changes for a collection.
 
 ```bash
 docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16
@@ -240,7 +242,7 @@ The `Synthetic check` workflow runs it every six hours against an ephemeral nonp
 
 `npm run bench` measures the live HTTP API and compares the in-memory store through the router with PostgreSQL through the router. It is a local tool. It is not part of `npm test`, and it does not start a scheduled job.
 
-The benchmarker starts the server itself, once per layout, with the same workload, offered load, record shape, warmup, duration, concurrency, and seed. The record shape is `{ status: string, totalCents: integer, createdAt: timestamp }`. Layouts run one after the other. The memory server is started without `LAMEDDB_DATABASE_URL`. The PostgreSQL server is started only when that URL is set. Without it, PostgreSQL is skipped with a message and the memory numbers are not reported as a PostgreSQL result.
+The benchmarker starts the server itself, once per layout, with the same workload, offered load, record shape, warmup, duration, concurrency, and seed. The record shape is `{ status: string, totalCents: integer, createdAt: timestamp }`. Layouts run one after the other. The memory server is started with `LAMEDDB_ENGINE=memory` and without `LAMEDDB_DATABASE_URL`. The PostgreSQL server is started only when that URL is set. Without it, PostgreSQL is skipped with a message and the memory numbers are not reported as a PostgreSQL result.
 
 ```bash
 docker run --rm --name lameddb-postgres -e POSTGRES_PASSWORD=lamed -e POSTGRES_USER=lamed -e POSTGRES_DB=lamed -p 5432:5432 postgres:16

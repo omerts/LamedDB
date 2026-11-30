@@ -7,6 +7,7 @@ export {
   ENGINE_ROLES,
   ENGINE_SNAPSHOTS,
   EngineRegistry,
+  duckdbReadDescriptor,
   memoryStoreDescriptor,
   postgresStoreDescriptor,
 } from "./engine/registry.js";
@@ -21,8 +22,13 @@ export type {
   RegisteredEngine,
 } from "./engine/registry.js";
 export { Catalog, resolveWriter } from "./engine/catalog.js";
+export { AdaptivePlanner } from "./engine/planner.js";
+export type { PlannerOptions, ProjectionControl } from "./engine/planner.js";
+export { openProductBackend } from "./engine/product-backend.js";
+export type { ProductBackend, ProductBackendOptions } from "./engine/product-backend.js";
 export { Router, SINGLE_STORE_ENGINE_ID, routerForStore } from "./engine/router.js";
-export type { LogicalRequest, RequestConsistency, RequestScope, ResolvedRoute } from "./engine/router.js";
+export type { LogicalRequest, ReadSelection, RequestConsistency, RequestScope, ResolvedRoute } from "./engine/router.js";
+export type { UsageEvent, UsageFilter } from "./engine/usage.js";
 export type {
   CatalogChange,
   CatalogGeneration,
@@ -37,8 +43,12 @@ export { CollectionClient, LamedDB } from "./sdk/client.js";
 export type { LamedDBOptions } from "./sdk/client.js";
 export { MemoryStore } from "./storage/memory-store.js";
 export type { MemoryStoreOptions } from "./storage/memory-store.js";
+export { DuckDbProjection } from "./storage/duckdb-projection.js";
+export type { BuiltProjection, DuckDbProjectionOptions } from "./storage/duckdb-projection.js";
+export { startLocalPostgres } from "./storage/local-postgres.js";
+export type { LocalPostgres } from "./storage/local-postgres.js";
 export { PostgresStore } from "./storage/postgres-store.js";
-export type { PostgresStoreOptions, StoredChange } from "./storage/postgres-store.js";
+export type { ChangeTail, CollectionSnapshot, PostgresStoreOptions, StoredChange } from "./storage/postgres-store.js";
 export type { Store } from "./storage/store.js";
 export type {
   AggregateCall,

@@ -364,6 +364,7 @@ describe("benchmark env", () => {
     const memory = serverEnvironment(parent, "memory", { apiKey: SECRET_KEY, changeLogMax: 32, port: 0 });
 
     expect(memory.LAMEDDB_DATABASE_URL).toBeUndefined();
+    expect(memory.LAMEDDB_ENGINE).toBe("memory");
     expect(memory.LAMEDDB_URL).toBeUndefined();
     expect(memory.LAMEDDB_API_KEYS).toBe(SECRET_KEY);
     expect(memory.LAMEDDB_CHANGE_LOG_MAX).toBe("32");
@@ -378,6 +379,7 @@ describe("benchmark env", () => {
     });
 
     expect(postgres.LAMEDDB_DATABASE_URL).toBe(LOCAL_URL);
+    expect(postgres.LAMEDDB_ENGINE).toBe("postgres");
     expect(() => serverEnvironment(parent, "postgres", { apiKey: SECRET_KEY, changeLogMax: 32, port: 0 })).toThrow(
       /without LAMEDDB_DATABASE_URL/,
     );

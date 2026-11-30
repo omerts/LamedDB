@@ -1,10 +1,12 @@
+import { createHash, randomBytes } from "node:crypto";
+
 import { DatabaseError, escapeIdentifier, Pool } from "pg";
 import type { PoolClient, QueryResultRow } from "pg";
 
 import { LamedError } from "../errors.js";
 import type { AliasMap, CollectionInfo, FieldMap, FieldType, JsonObject, RecordEnvelope } from "../types.js";
-import { assertNoEmbeddedNul, parseDeleteRecordOptions, parsePostgresStoreOptions } from "../validate.js";
-import { compareRecords, computeAggregates, isAfter, matchesFilters } from "./query.js";
+import { assertNoEmbeddedNul, parseCollectionName, parseDeleteRecordOptions, parsePostgresStoreOptions } from "../validate.js";
+import { compareRecords, computeAggregates, isAfter, matchesFilters, type RecordFilter } from "./query.js";
 import {
   assertChangeWindow,
   prepareChangeRead,
@@ -42,7 +44,31 @@ export interface PostgresStoreOptions {
   maxIdempotencyKeys?: number;
   /** How many committed changes one collection keeps. The oldest positions are dropped past this. */
   maxChangeLogEntries?: number;
+  /**
+   * Connections in the pool this store opens. Ignored when `pool` is set.
+   * The embedded database accepts one connection.
+   */
+  maxConnections?: number;
 }
+
+/** One consistent view of a collection, including the change-log head. */
+export interface CollectionSnapshot {
+  revision: number;
+  /** Last committed change position, or 0 when the log is empty. */
+  head: number;
+  records: RecordEnvelope[];
+  fields: FieldMap;
+  aliases?: AliasMap;
+}
+
+/** The change tail after a projection position. `keys` is empty when `status` is `over-budget`. */
+export type ChangeTail =
+  | {
+      status: "ok";
+      head: number;
+      keys: { id: string; record: RecordEnvelope | null }[];
+    }
+  | { status: "over-budget"; head: number };
 
 interface LiveKey {
   fingerprint: string;
@@ -77,7 +103,11 @@ export class PostgresStore implements Store {
 
   private readonly changes: string;
 
+  private readonly adaptive: string;
+
   private readonly meta: string;
+
+  private readonly identity: string;
 
   private readonly sequenceRegclass: string;
 
@@ -93,6 +123,19 @@ export class PostgresStore implements Store {
 
   private readonly maxChangeLogEntries: number;
 
+  private readonly maxConnections: number;
+
+  /** Serializes use of the single local connection so a long job does not time out later requests. */
+  private turn: Promise<void> = Promise.resolve();
+
+  /** Field names that have an automatic equality index, keyed by collection. */
+  private readonly adaptiveFields = new Map<string, Map<string, string>>();
+
+  private adaptiveLoaded = false;
+
+  /** Index names whose drop failed after the collection was already deleted. */
+  private pendingIndexDrops: string[] = [];
+
   constructor(options: PostgresStoreOptions) {
     const parsed = parsePostgresStoreOptions(options);
 
@@ -106,15 +149,18 @@ export class PostgresStore implements Store {
     // Index names cannot be schema-qualified. PostgreSQL creates the index in the table's schema.
     this.idempotencyOrderIndex = escapeIdentifier("idempotency_stored_at_seq");
     this.changes = `${this.schemaSql}.changes`;
+    this.adaptive = `${this.schemaSql}.adaptive_indexes`;
     this.meta = `${this.schemaSql}.meta`;
+    this.identity = `${this.schemaSql}.database_identity`;
     this.sequenceRegclass = `${this.schemaSql}.idempotency_seq`;
     this.now = parsed.now;
     this.idempotencyTtlMs = parsed.idempotencyTtlMs;
     this.maxIdempotencyKeys = parsed.maxIdempotencyKeys;
     this.maxChangeLogEntries = parsed.maxChangeLogEntries;
+    this.maxConnections = parsed.maxConnections;
 
     if (parsed.pool === undefined) {
-      this.pool = openPool(parsed.connectionString);
+      this.pool = openPool(parsed.connectionString, parsed.maxConnections);
       this.ownsPool = true;
     } else {
       this.pool = parsed.pool as Pool;
@@ -188,11 +234,45 @@ export class PostgresStore implements Store {
         )`,
       );
       await client.query(
+        `CREATE TABLE IF NOT EXISTS ${this.adaptive} (
+          collection text NOT NULL,
+          field text NOT NULL,
+          index_name text NOT NULL,
+          PRIMARY KEY (collection, field)
+        )`,
+      );
+      await client.query(
         `INSERT INTO ${this.meta} (id, next_revision) VALUES (1, 1) ON CONFLICT (id) DO NOTHING`,
+      );
+      await client.query(
+        `CREATE TABLE IF NOT EXISTS ${this.identity} (
+          id integer PRIMARY KEY CHECK (id = 1),
+          database_id text NOT NULL
+        )`,
+      );
+      await client.query(
+        `INSERT INTO ${this.identity} (id, database_id) VALUES (1, $1) ON CONFLICT (id) DO NOTHING`,
+        [randomBytes(16).toString("hex")],
       );
     });
 
     await this.ensureIdempotencyOrderIndex();
+    await this.dropOrphanAdaptiveIndexes();
+  }
+
+  /** Stable id of this database. Projections refuse a manifest from a different one. */
+  async databaseId(): Promise<string> {
+    const rows = await this.rowsFromPool<{ database_id: string }>(
+      `SELECT database_id FROM ${this.identity} WHERE id = 1`,
+      [],
+    );
+    const id = rows[0]?.database_id;
+
+    if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) {
+      throw new LamedError("internal", "Stored database identity is unreadable.");
+    }
+
+    return id;
   }
 
   /**
@@ -224,23 +304,15 @@ export class PostgresStore implements Store {
   }
 
   private async idempotencyOrderIndexState(): Promise<"valid" | "invalid" | "missing"> {
-    let rows: { valid: boolean }[];
-
-    try {
-      const result = await this.pool.query<{ valid: boolean }>(
-        `SELECT index_entry.indisvalid AS valid
-         FROM pg_class AS index_rel
-         JOIN pg_namespace AS namespace ON namespace.oid = index_rel.relnamespace
-         JOIN pg_index AS index_entry ON index_entry.indexrelid = index_rel.oid
-         WHERE namespace.nspname = $1
-           AND index_rel.relname = $2`,
-        [this.schemaName, "idempotency_stored_at_seq"],
-      );
-
-      rows = result.rows;
-    } catch (error) {
-      throw redact(error, this.connectionString);
-    }
+    const rows = await this.rowsFromPool<{ valid: boolean }>(
+      `SELECT index_entry.indisvalid AS valid
+       FROM pg_class AS index_rel
+       JOIN pg_namespace AS namespace ON namespace.oid = index_rel.relnamespace
+       JOIN pg_index AS index_entry ON index_entry.indexrelid = index_rel.oid
+       WHERE namespace.nspname = $1
+         AND index_rel.relname = $2`,
+      [this.schemaName, "idempotency_stored_at_seq"],
+    );
 
     const row = rows[0];
 
@@ -252,11 +324,13 @@ export class PostgresStore implements Store {
   }
 
   private async queryAutocommit(text: string): Promise<void> {
-    try {
-      await this.pool.query(text);
-    } catch (error) {
-      throw redact(error, this.connectionString);
-    }
+    await this.oneAtATime(async () => {
+      try {
+        await this.pool.query(text);
+      } catch (error) {
+        throw redact(error, this.connectionString);
+      }
+    });
   }
 
   /** Close the pool this store opened. A shared pool is left running. */
@@ -320,11 +394,25 @@ export class PostgresStore implements Store {
   }
 
   async deleteCollection(name: string): Promise<boolean> {
-    return this.withTransaction(async (client) => {
+    const indexNames = await this.adaptiveIndexNames(name);
+    const deleted = await this.withTransaction(async (client) => {
       const removed = await client.query(`DELETE FROM ${this.collections} WHERE name = $1`, [name]);
 
       return (removed.rowCount ?? 0) > 0;
     });
+
+    if (!deleted) {
+      return false;
+    }
+
+    try {
+      await this.dropNamedIndexes(name, indexNames);
+    } catch {
+      this.adaptiveFields.delete(name);
+      this.pendingIndexDrops.push(...indexNames);
+    }
+
+    return true;
   }
 
   async putRecord(input: PutRecordInput): Promise<PutRecordResult> {
@@ -462,7 +550,7 @@ export class PostgresStore implements Store {
   }
 
   async listRecords(input: ListRecordsInput): Promise<ListRecordsResult> {
-    const records = await this.readCollectionSnapshot(input.collection, input.collectionRevision);
+    const records = await this.loadRecords(input.collection, input.collectionRevision, input.filters);
     const matching = records.filter((record) => matchesFilters(record, input.filters));
 
     matching.sort((left, right) => compareRecords(left, right, input.sort));
@@ -481,15 +569,292 @@ export class PostgresStore implements Store {
    * One SELECT, then the totals. Nothing is awaited between that snapshot and the result.
    */
   async aggregateRecords(input: AggregateRecordsInput): Promise<AggregateRecordsResult> {
-    const records = await this.readCollectionSnapshot(input.collection, input.collectionRevision);
+    const records = await this.loadRecords(input.collection, input.collectionRevision, input.filters);
 
     return { groups: [computeAggregates(records, input.filters, input.aggregates)] };
   }
 
   /**
+   * Records and the change-log head from one repeatable snapshot.
+   * `head` is the last committed position, or 0 when nothing has been committed.
+   */
+  async readSnapshot(collection: string): Promise<CollectionSnapshot> {
+    return this.oneAtATime(async () => this.readSnapshotNow(collection));
+  }
+
+  private async readSnapshotNow(collection: string): Promise<CollectionSnapshot> {
+    const name = parseCollectionName(collection);
+    const client = await this.connect();
+
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await client.query("SET LOCAL lock_timeout = '10s'");
+
+      const rows = await this.rows<{
+        revision: string;
+        next_change: string;
+        fields: unknown;
+        aliases: unknown;
+        id: string | null;
+        version: string | null;
+        data: unknown;
+      }>(
+        client,
+        `SELECT c.revision::text AS revision,
+                c.next_change::text AS next_change,
+                c.fields AS fields,
+                c.aliases AS aliases,
+                r.id AS id,
+                r.version::text AS version,
+                r.data AS data
+         FROM ${this.collections} AS c
+         LEFT JOIN ${this.records} AS r ON r.collection = c.name
+         WHERE c.name = $1`,
+        [name],
+      );
+      const first = rows[0];
+
+      if (first === undefined) {
+        throw new LamedError("not_found", `Collection "${name}" does not exist.`);
+      }
+
+      const info = collectionInfo(name, readFields(first.fields), readAliases(first.aliases));
+      const snapshot: CollectionSnapshot = {
+        revision: readInteger(first.revision, "revision"),
+        head: readInteger(first.next_change, "position"),
+        records: snapshotRecords(rows),
+        fields: info.fields,
+      };
+
+      if (info.aliases !== undefined) {
+        snapshot.aliases = info.aliases;
+      }
+
+      await client.query("COMMIT");
+
+      return snapshot;
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // The original failure is the one callers handle.
+      }
+
+      throw redact(error, this.connectionString);
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Keys changed after `afterPosition`, and each key's final visible record, from one repeatable snapshot.
+   * A missing record is a delete. `over-budget` means the tail is too large to reconcile and the caller
+   * should use the authoritative scan. An expired or gapped log throws `position_expired`.
+   */
+  async readChangeTail(
+    collection: string,
+    collectionRevision: number,
+    afterPosition: number,
+    limits: { maxKeys: number; maxBytes: number },
+  ): Promise<ChangeTail> {
+    return this.oneAtATime(() => this.readChangeTailNow(collection, collectionRevision, afterPosition, limits));
+  }
+
+  private async readChangeTailNow(
+    collection: string,
+    collectionRevision: number,
+    afterPosition: number,
+    limits: { maxKeys: number; maxBytes: number },
+  ): Promise<ChangeTail> {
+    const name = parseCollectionName(collection);
+    const after = parseTailPosition(afterPosition);
+    const maxKeys = parseTailBudget(limits.maxKeys, "maxKeys");
+    const maxBytes = parseTailBudget(limits.maxBytes, "maxBytes");
+
+    if (!Number.isSafeInteger(collectionRevision) || collectionRevision < 0) {
+      throw new LamedError("invalid_argument", "Collection revision must be a non-negative safe integer.");
+    }
+
+    const client = await this.connect();
+
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await client.query("SET LOCAL lock_timeout = '10s'");
+
+      const headRows = await this.rows<{ revision: string; next_change: string; oldest: string | null }>(
+        client,
+        `SELECT c.revision::text AS revision,
+                c.next_change::text AS next_change,
+                MIN(ch.log_position)::text AS oldest
+         FROM ${this.collections} AS c
+         LEFT JOIN ${this.changes} AS ch ON ch.collection = c.name
+         WHERE c.name = $1
+         GROUP BY c.revision, c.next_change`,
+        [name],
+      );
+      const head = headRows[0];
+
+      if (head === undefined) {
+        throw new LamedError("not_found", `Collection "${name}" does not exist.`);
+      }
+
+      if (readInteger(head.revision, "revision") !== collectionRevision) {
+        throw new LamedError("not_found", `Collection "${name}" does not exist.`);
+      }
+
+      const tail = readInteger(head.next_change, "position");
+      const oldest = head.oldest === null ? undefined : readInteger(head.oldest, "position");
+
+      assertChangeWindow(after, oldest, tail);
+
+      const sizeRows = await this.rows<{ keys: string; bytes: string }>(
+        client,
+        `SELECT COUNT(*)::text AS keys,
+                COALESCE(SUM(octet_length(r.data::text)), 0)::text AS bytes
+         FROM (
+           SELECT DISTINCT ch.record_id
+           FROM ${this.changes} AS ch
+           WHERE ch.collection = $1
+             AND ch.log_position > $2::bigint
+         ) AS changed
+         LEFT JOIN ${this.records} AS r
+           ON r.collection = $1
+          AND r.id = changed.record_id`,
+        [name, after],
+      );
+      const size = sizeRows[0];
+      const keyCount = size === undefined ? 0 : readInteger(size.keys, "keys");
+      const byteCount = size === undefined ? 0 : readInteger(size.bytes, "bytes");
+
+      if (keyCount > maxKeys || byteCount > maxBytes) {
+        await client.query("COMMIT");
+
+        return { status: "over-budget", head: tail };
+      }
+
+      const recordRows = await this.rows<{ id: string; version: string | null; data: unknown }>(
+        client,
+        `SELECT changed.record_id AS id, r.version::text AS version, r.data AS data
+         FROM (
+           SELECT DISTINCT ch.record_id
+           FROM ${this.changes} AS ch
+           WHERE ch.collection = $1
+             AND ch.log_position > $2::bigint
+         ) AS changed
+         LEFT JOIN ${this.records} AS r
+           ON r.collection = $1
+          AND r.id = changed.record_id`,
+        [name, after],
+      );
+
+      await client.query("COMMIT");
+
+      return { status: "ok", head: tail, keys: tailKeys(recordRows) };
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // The original failure is the one callers handle.
+      }
+
+      throw redact(error, this.connectionString);
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Create an equality index for one declared field. A second call leaves the index in place. */
+  async ensureAdaptiveIndex(collection: string, field: string): Promise<boolean> {
+    const name = parseCollectionName(collection);
+    const fieldName = parseIndexField(field);
+    const existing = await this.getCollection(name);
+
+    if (existing === null || !Object.hasOwn(existing.fields, fieldName)) {
+      return false;
+    }
+
+    await this.ensureAdaptiveLoaded();
+
+    if (this.adaptiveFields.get(name)?.has(fieldName)) {
+      return true;
+    }
+
+    const indexName = adaptiveIndexName(name, existing.revision, fieldName);
+
+    await this.queryAutocommit(
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${escapeIdentifier(indexName)}
+       ON ${this.records} ((data->>'${fieldName}'))
+       WHERE collection = '${name}'`,
+    );
+    await this.rowsFromPool(
+      `INSERT INTO ${this.adaptive} (collection, field, index_name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (collection, field) DO NOTHING`,
+      [name, fieldName, indexName],
+    );
+
+    const fields = this.adaptiveFields.get(name) ?? new Map<string, string>();
+
+    fields.set(fieldName, indexName);
+    this.adaptiveFields.set(name, fields);
+
+    return true;
+  }
+
+  /** True when this collection has an automatic equality index on `field`. */
+  async hasAdaptiveIndex(collection: string, field: string): Promise<boolean> {
+    const name = parseCollectionName(collection);
+    const fieldName = parseIndexField(field);
+
+    await this.ensureAdaptiveLoaded();
+
+    return this.adaptiveFields.get(name)?.has(fieldName) ?? false;
+  }
+
+  /**
    * Every record of one collection revision, from a single statement snapshot.
    * The rows are not copied here. `listRecords` copies only the page it returns.
+   * A single scalar equality on an automatic index is pushed into that statement.
    */
+  private async loadRecords(
+    collection: string,
+    collectionRevision: number,
+    filters: readonly RecordFilter[],
+  ): Promise<RecordEnvelope[]> {
+    const indexed = indexedEquality(filters);
+
+    if (indexed !== undefined && (await this.hasAdaptiveIndex(collection, indexed.field))) {
+      return this.readIndexedSnapshot(collection, collectionRevision, indexed);
+    }
+
+    return this.readCollectionSnapshot(collection, collectionRevision);
+  }
+
+  private async readIndexedSnapshot(
+    collection: string,
+    collectionRevision: number,
+    filter: { field: string; typeName: "string" | "number"; text: string },
+  ): Promise<RecordEnvelope[]> {
+    const fieldName = parseIndexField(filter.field);
+    const rows = await this.rowsFromPool<{
+      revision: string;
+      id: string | null;
+      version: string | null;
+      data: unknown;
+    }>(
+      `SELECT c.revision::text AS revision, r.id AS id, r.version::text AS version, r.data AS data
+       FROM ${this.collections} AS c
+       LEFT JOIN ${this.records} AS r
+         ON r.collection = c.name
+        AND json_typeof(r.data -> '${fieldName}') = $2
+        AND (r.data->>'${fieldName}') = $3
+       WHERE c.name = $1`,
+      [collection, filter.typeName, filter.text],
+    );
+
+    return snapshotRecords(requireSnapshotRows(rows, collection, collectionRevision));
+  }
+
   private async readCollectionSnapshot(collection: string, collectionRevision: number): Promise<RecordEnvelope[]> {
     const rows = await this.rowsFromPool<{
       revision: string;
@@ -503,31 +868,131 @@ export class PostgresStore implements Store {
        WHERE c.name = $1`,
       [collection],
     );
-    const first = rows[0];
 
-    if (first === undefined) {
-      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+    return snapshotRecords(requireSnapshotRows(rows, collection, collectionRevision));
+  }
+
+  private async ensureAdaptiveLoaded(): Promise<void> {
+    if (this.adaptiveLoaded) {
+      return;
     }
 
-    if (readInteger(first.revision, "revision") !== collectionRevision) {
-      throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
-    }
+    const rows = await this.rowsFromPool<{ collection: string; field: string; index_name: string }>(
+      `SELECT collection, field, index_name FROM ${this.adaptive}`,
+      [],
+    );
 
-    const records: RecordEnvelope[] = [];
+    this.adaptiveFields.clear();
 
     for (const row of rows) {
-      if (typeof row.id !== "string" || row.version === null) {
+      if (!FIELD_NAME.test(row.field) || !INDEX_NAME.test(row.index_name)) {
         continue;
       }
 
-      records.push({
-        id: row.id,
-        version: readInteger(row.version, "version"),
-        data: readJsonObject(row.data),
-      });
+      const fields = this.adaptiveFields.get(row.collection) ?? new Map<string, string>();
+
+      fields.set(row.field, row.index_name);
+      this.adaptiveFields.set(row.collection, fields);
     }
 
-    return records;
+    this.adaptiveLoaded = true;
+  }
+
+  private async adaptiveIndexNames(collection: string): Promise<string[]> {
+    await this.flushPendingIndexDrops();
+    await this.ensureAdaptiveLoaded();
+
+    return [...(this.adaptiveFields.get(collection)?.values() ?? [])];
+  }
+
+  private async dropNamedIndexes(collection: string, indexNames: readonly string[]): Promise<void> {
+    for (const indexName of indexNames) {
+      if (!INDEX_NAME.test(indexName)) {
+        continue;
+      }
+
+      await this.queryAutocommit(
+        `DROP INDEX CONCURRENTLY IF EXISTS ${this.schemaSql}.${escapeIdentifier(indexName)}`,
+      );
+    }
+
+    if (indexNames.length > 0) {
+      await this.rowsFromPool(
+        `DELETE FROM ${this.adaptive} WHERE collection = $1 AND index_name = ANY($2::text[])`,
+        [collection, indexNames],
+      );
+    }
+
+    const fields = this.adaptiveFields.get(collection);
+
+    if (fields !== undefined) {
+      for (const [field, indexName] of fields) {
+        if (indexNames.includes(indexName)) {
+          fields.delete(field);
+        }
+      }
+
+      if (fields.size === 0) {
+        this.adaptiveFields.delete(collection);
+      }
+    }
+  }
+
+  private async flushPendingIndexDrops(): Promise<void> {
+    const pending = this.pendingIndexDrops;
+
+    if (pending.length === 0) {
+      return;
+    }
+
+    this.pendingIndexDrops = [];
+
+    for (const indexName of pending) {
+      try {
+        if (INDEX_NAME.test(indexName)) {
+          await this.queryAutocommit(
+            `DROP INDEX CONCURRENTLY IF EXISTS ${this.schemaSql}.${escapeIdentifier(indexName)}`,
+          );
+        }
+
+        await this.rowsFromPool(`DELETE FROM ${this.adaptive} WHERE index_name = $1`, [indexName]);
+      } catch {
+        this.pendingIndexDrops.push(indexName);
+      }
+    }
+  }
+
+  /** Drop indexes whose collection is already gone, including after a failed cleanup. */
+  private async dropOrphanAdaptiveIndexes(): Promise<void> {
+    await this.flushPendingIndexDrops();
+
+    const rows = await this.rowsFromPool<{ index_name: string }>(
+      `SELECT a.index_name
+       FROM ${this.adaptive} AS a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${this.collections} AS c WHERE c.name = a.collection
+       )`,
+      [],
+    );
+
+    for (const row of rows) {
+      if (!INDEX_NAME.test(row.index_name)) {
+        continue;
+      }
+
+      await this.queryAutocommit(
+        `DROP INDEX CONCURRENTLY IF EXISTS ${this.schemaSql}.${escapeIdentifier(row.index_name)}`,
+      );
+    }
+
+    await this.rowsFromPool(
+      `DELETE FROM ${this.adaptive} AS a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${this.collections} AS c WHERE c.name = a.collection
+       )`,
+      [],
+    );
+    this.adaptiveLoaded = false;
   }
 
   /**
@@ -905,6 +1370,35 @@ export class PostgresStore implements Store {
   }
 
   private async withTransaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
+    return this.oneAtATime(() => this.withTransactionNow(run));
+  }
+
+  /**
+   * When this store owns the only connection, later requests wait here instead of
+   * failing the pool's connect timeout while a snapshot or index build is running.
+   * The connection is released before a projection build writes Parquet.
+   */
+  private async oneAtATime<T>(run: () => Promise<T>): Promise<T> {
+    if (this.maxConnections !== 1 || !this.ownsPool) {
+      return run();
+    }
+
+    const previous = this.turn;
+    let release: () => void = () => {};
+
+    this.turn = new Promise((resolve) => {
+      release = resolve;
+    });
+    await previous;
+
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  }
+
+  private async withTransactionNow<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.connect();
 
     try {
@@ -948,21 +1442,140 @@ export class PostgresStore implements Store {
   }
 
   private async rowsFromPool<T extends QueryResultRow>(text: string, values: unknown[]): Promise<T[]> {
-    try {
-      const result = await this.pool.query<T>(text, values);
+    return this.oneAtATime(async () => {
+      try {
+        const result = await this.pool.query<T>(text, values);
 
-      return result.rows;
-    } catch (error) {
-      throw redact(error, this.connectionString);
-    }
+        return result.rows;
+      } catch (error) {
+        throw redact(error, this.connectionString);
+      }
+    });
   }
 }
 
-function openPool(connectionString: string): Pool {
+const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const INDEX_NAME = /^lamed_auto_[0-9a-f]{16}$/;
+
+function requireSnapshotRows(
+  rows: { revision: string; id: string | null; version: string | null; data: unknown }[],
+  collection: string,
+  collectionRevision: number,
+): { revision: string; id: string | null; version: string | null; data: unknown }[] {
+  const first = rows[0];
+
+  if (first === undefined) {
+    throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+  }
+
+  if (readInteger(first.revision, "revision") !== collectionRevision) {
+    throw new LamedError("not_found", `Collection "${collection}" does not exist.`);
+  }
+
+  return rows;
+}
+
+function snapshotRecords(
+  rows: readonly { id: string | null; version: string | null; data: unknown }[],
+): RecordEnvelope[] {
+  const records: RecordEnvelope[] = [];
+
+  for (const row of rows) {
+    if (typeof row.id !== "string" || row.version === null) {
+      continue;
+    }
+
+    records.push({
+      id: row.id,
+      version: readInteger(row.version, "version"),
+      data: readJsonObject(row.data),
+    });
+  }
+
+  return records;
+}
+
+function tailKeys(
+  rows: readonly { id: string; version: string | null; data: unknown }[],
+): { id: string; record: RecordEnvelope | null }[] {
+  const keys: { id: string; record: RecordEnvelope | null }[] = [];
+
+  for (const row of rows) {
+    if (row.version === null) {
+      keys.push({ id: row.id, record: null });
+      continue;
+    }
+
+    keys.push({
+      id: row.id,
+      record: {
+        id: row.id,
+        version: readInteger(row.version, "version"),
+        data: readJsonObject(row.data),
+      },
+    });
+  }
+
+  return keys;
+}
+
+function indexedEquality(
+  filters: readonly RecordFilter[],
+): { field: string; typeName: "string" | "number"; text: string } | undefined {
+  const filter = filters[0];
+
+  if (filters.length !== 1 || filter === undefined || filter.op !== "eq" || filter.field === "id") {
+    return undefined;
+  }
+
+  if (typeof filter.value === "string") {
+    return { field: filter.field, typeName: "string", text: filter.value };
+  }
+
+  if (typeof filter.value === "number" && Number.isSafeInteger(filter.value)) {
+    return { field: filter.field, typeName: "number", text: String(filter.value) };
+  }
+
+  return undefined;
+}
+
+function parseIndexField(field: unknown): string {
+  if (typeof field !== "string" || !FIELD_NAME.test(field) || field === "id") {
+    throw new LamedError("invalid_argument", "Index field must be a declared field name.", { parameter: "field" });
+  }
+
+  return field;
+}
+
+function adaptiveIndexName(collection: string, revision: number, field: string): string {
+  const hash = createHash("sha256").update(`${collection}\0${revision}\0${field}`).digest("hex").slice(0, 16);
+
+  return `lamed_auto_${hash}`;
+}
+
+function parseTailPosition(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new LamedError("invalid_argument", "Change position must be a non-negative safe integer.", {
+      parameter: "afterPosition",
+    });
+  }
+
+  return value;
+}
+
+function parseTailBudget(value: unknown, parameter: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new LamedError("invalid_argument", `${parameter} must be a positive safe integer.`, { parameter });
+  }
+
+  return value;
+}
+
+function openPool(connectionString: string, max: number): Pool {
   try {
     const pool = new Pool({
       connectionString,
-      max: 10,
+      max,
       connectionTimeoutMillis: 5_000,
       application_name: "lameddb",
     });

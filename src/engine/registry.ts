@@ -178,6 +178,25 @@ export function memoryStoreDescriptor(): EngineDescriptor {
 }
 
 /**
+ * Honest descriptor for a DuckDB read over Parquet projections.
+ * It serves lists and aggregates exactly, in the requested order, from files rebuilt
+ * from a write authority. It does not accept mutations.
+ */
+export function duckdbReadDescriptor(): EngineDescriptor {
+  return {
+    kind: "duckdb",
+    roles: ["derived-read"],
+    operations: ["getCollection", "listRecords", "aggregateRecords"],
+    fieldTypes: [...FIELD_TYPES],
+    exactness: "exact",
+    ordering: true,
+    snapshot: "per-call",
+    recovery: "durable",
+    resourceProfile: "parquet-pool",
+  };
+}
+
+/**
  * Honest descriptor for a `PostgresStore`.
  * Same operations and exact ordering as the in-memory store, and it keeps data after the process exits.
  * The router still selects it through `resolveWriter`. The store does not read ownership itself.
