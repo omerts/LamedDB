@@ -24,7 +24,9 @@ npm install
 npm test
 ```
 
-When `LAMEDDB_TEST_DATABASE_URL` is set, the store contract and the HTTP and SDK tests run against PostgreSQL. When it is unset, the contract is skipped and the HTTP tests use the process store.
+When `LAMEDDB_TEST_DATABASE_URL` is set, the store contract and the HTTP, SDK, and MCP tests run through the router with PostgreSQL registered. When it is unset, those PostgreSQL checks are skipped with a message and the HTTP tests use the in-memory engine.
+
+`LAMEDDB_TEST_ENGINE` selects `memory` or `postgres`. An unknown value fails the run and does not fall back to memory. `npm test` also repeats the HTTP, SDK, and MCP suite with two engine instances that own disjoint collections (`LAMEDDB_TEST_LAYOUT=split`).
 
 ## Run
 

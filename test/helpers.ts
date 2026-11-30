@@ -1,8 +1,6 @@
-import { randomBytes } from "node:crypto";
-
-import { escapeIdentifier, Pool } from "pg";
-
-import { LamedDB, listen, PostgresStore, type ListenOptions, type RunningServer } from "../src/index.js";
+import { LamedDB, listen, type ListenOptions, type RunningServer } from "../src/index.js";
+import { openRoutedEngines, type RoutedEngines } from "./routed-store.js";
+import { conformancePlan } from "./test-engine.js";
 
 /** Key the shared test server and its clients send. */
 export const TEST_API_KEY = "test-key";
@@ -18,9 +16,11 @@ export interface TestServer {
 /**
  * Start a server with a test key and return an SDK client and a fetch wrapper that send it.
  * Pass `apiKeys` to use a different list. The client and wrapper use the first key.
- * A caller-supplied `store` or `service` is used as given. Otherwise, when
- * `LAMEDDB_TEST_DATABASE_URL` is set, the server uses a new PostgreSQL schema and
- * drops that schema when the server closes.
+ * A caller-supplied `store` or `service` is used as given. Otherwise the server
+ * registers the engine from `LAMEDDB_TEST_ENGINE` (memory, or postgres when
+ * `LAMEDDB_TEST_DATABASE_URL` is set and the engine is unset) and routes through it.
+ * `LAMEDDB_TEST_LAYOUT=split` registers two instances that own disjoint collections.
+ * A postgres schema is dropped when the server closes. The URL is not logged.
  */
 export async function startTestServer(
   options: Partial<Omit<ListenOptions, "apiKeys">> & { apiKeys?: readonly string[] } = {},
@@ -44,10 +44,10 @@ export async function startTestServer(
     listenOptions.service = options.service;
   }
 
-  const postgres = await openPostgresTestStore(options);
+  const routed = await openDefaultEngines(options);
 
-  if (postgres !== undefined) {
-    listenOptions.store = postgres.store;
+  if (routed !== undefined) {
+    listenOptions.service = routed.service;
   }
 
   let server: RunningServer;
@@ -55,8 +55,8 @@ export async function startTestServer(
   try {
     server = await listen(listenOptions);
   } catch (error) {
-    if (postgres !== undefined) {
-      await postgres.release();
+    if (routed !== undefined) {
+      await routed.close();
     }
 
     throw error;
@@ -65,7 +65,7 @@ export async function startTestServer(
   const apiKey = apiKeys[0] ?? TEST_API_KEY;
 
   return {
-    server: postgres === undefined ? server : releaseOnClose(server, postgres.release),
+    server: routed === undefined ? server : releaseOnClose(server, routed.close),
     apiKey,
     db: new LamedDB({ baseUrl: server.url, apiKey }),
     fetch: fetchWithApiKey(apiKey),
@@ -84,65 +84,21 @@ export function fetchWithApiKey(apiKey: string, baseFetch: typeof fetch = global
   };
 }
 
-const TEST_DATABASE_URL = configuredDatabaseUrl(process.env.LAMEDDB_TEST_DATABASE_URL);
-
-interface PostgresTestStore {
-  store: PostgresStore;
-  release(): Promise<void>;
-}
-
-async function openPostgresTestStore(options: {
+async function openDefaultEngines(options: {
   store?: ListenOptions["store"];
   service?: ListenOptions["service"];
-}): Promise<PostgresTestStore | undefined> {
-  if (TEST_DATABASE_URL === undefined || options.store !== undefined || options.service !== undefined) {
+}): Promise<RoutedEngines | undefined> {
+  if (options.store !== undefined || options.service !== undefined) {
     return undefined;
   }
 
-  const databaseUrl = TEST_DATABASE_URL;
-  const schema = `h_${randomBytes(8).toString("hex")}`;
-  const pool = new Pool({
-    connectionString: databaseUrl,
-    max: 4,
-    connectionTimeoutMillis: 10_000,
-    application_name: "lameddb-test",
+  const plan = conformancePlan(process.env);
+
+  return openRoutedEngines({
+    engine: plan.engine,
+    layout: plan.layout,
+    ...(plan.databaseUrl !== undefined ? { databaseUrl: plan.databaseUrl } : {}),
   });
-
-  pool.on("error", () => {
-    // An idle client can drop after PostgreSQL closes it. The next request reports that.
-  });
-
-  let released = false;
-
-  const release = async (): Promise<void> => {
-    if (released) {
-      return;
-    }
-
-    released = true;
-
-    try {
-      await pool.query(`DROP SCHEMA IF EXISTS ${escapeIdentifier(schema)} CASCADE`);
-    } finally {
-      await pool.end();
-    }
-  };
-
-  try {
-    const store = new PostgresStore({
-      connectionString: databaseUrl,
-      schema,
-      pool,
-    });
-
-    await store.migrate();
-
-    return { store, release };
-  } catch (error) {
-    await release();
-
-    throw error;
-  }
 }
 
 function releaseOnClose(server: RunningServer, release: () => Promise<void>): RunningServer {
@@ -166,12 +122,4 @@ function releaseOnClose(server: RunningServer, release: () => Promise<void>): Ru
       }
     },
   };
-}
-
-function configuredDatabaseUrl(value: string | undefined): string | undefined {
-  if (value === undefined || value.trim() === "") {
-    return undefined;
-  }
-
-  return value.trim();
 }
