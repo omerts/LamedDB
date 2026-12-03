@@ -324,4 +324,41 @@ Opening an issue starts a coding agent. The agent implements the issue, runs the
 
 Idempotency for collection creation, event emit, consumer acknowledgements, push and long-poll delivery, the seven-day replay window, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create, collection read, and record get is rejected. `Idempotency-Key` on create, collection read, record get, and delete is rejected. `If-None-Match` on collection read, record get, and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`, and `after` and `limit` on `GET /v1/collections/{name}/changes`. A request body on get or delete is rejected. Those inputs are not silently ignored. The change log is not exposed through the MCP tool.
 
+## Software factory
+
+The software factory turns a ticket into a merged pull request. It is a hosted platform flow that sits on top of the issue trigger described in [Factory](#factory). It changes nothing in the database or its API.
+
+**Stages.**
+
+1. **Spec council.** Several agents turn a rough ticket into a spec.
+2. **Planning council.** Agents turn the spec into a technical plan.
+3. **Coding agent.** One agent implements the approved plan, follows `AGENTS.md`, and runs typecheck and tests.
+4. **Review swarm.** Reviewers, including Qodo, check the change. Valid High and Medium findings are fixed before the pull request moves on.
+5. **QA agent.** An agent checks the change against the ticket.
+6. **Human merge.** A person merges. The platform does not.
+
+**Entry labels.** `draft-spec` starts a ticket at the spec stage. `ai-ready` skips the spec stage and starts at planning, for a ticket that already says what to build.
+
+**Commands.** `/approve` accepts the output of the current stage and moves the ticket to the next one. `/abort` stops the run. Labels and commands are set up in the platform that hosts the flow. This repository does not define them.
+
+**Qodo.** Qodo reviews the pull request. Before any merge, run the findings check:
+
+```bash
+npm run check:qodo-findings -- --pr-url <pull request url>
+```
+
+`scripts/check-qodo-findings.ts` exits `1` while a High or Medium finding is open, `0` when none are, and `2` when the findings cannot be read. It does not dismiss findings or lower severities, and it does not replace green CI or the human merge approval.
+
+**Setup.**
+
+1. Install the platform on the repository and give it access to issues and pull requests.
+2. Create the labels `draft-spec` and `ai-ready`.
+3. Connect Qodo to the repository.
+4. Set the repository secrets the issue trigger and the Qodo check need, and keep them out of logs.
+5. Open an issue with one of the entry labels.
+
+**Stays manual.** Merging, deciding what goes in a ticket, and approving each stage with `/approve`.
+
+**Known limits.** A pull request does not start a run. An issue that has a linked pull request, or one labeled `needs-help`, `wontfix`, `invalid`, `duplicate`, or `question`, does not start a run. The author must be the repository owner or a collaborator. The review loop stops after 3 rounds, and a run with an unresolved High or Medium finding is reported as not done.
+
 License: MIT. See [LICENSE](LICENSE).
