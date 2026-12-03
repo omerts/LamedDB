@@ -19,7 +19,10 @@ import { startTestServer, TEST_API_KEY } from "./helpers.js";
 
 const AUTH = { authorization: `Bearer ${TEST_API_KEY}` };
 
-function fixture(indexes?: { collection: string; field: string }[]) {
+function fixture(
+  indexes?: { collection: string; field: string }[],
+  collection?: { revision: number; fields: Record<string, "string" | "integer" | "timestamp"> },
+) {
   const registry = new EngineRegistry();
 
   registry.register("postgres", new MemoryStore(), postgresStoreDescriptor());
@@ -38,8 +41,12 @@ function fixture(indexes?: { collection: string; field: string }[]) {
     async hasAdaptiveIndex() {
       return false;
     },
-    async getCollection() {
-      return null;
+    async getCollection(name: string) {
+      if (collection === undefined) {
+        return null;
+      }
+
+      return { name, revision: collection.revision, fields: collection.fields };
     },
     ...(indexes === undefined
       ? {}
@@ -183,6 +190,56 @@ describe("planner snapshot", () => {
     await planner.close();
   });
 
+  it("reports the writer for a list the router would send to PostgreSQL", async () => {
+    const { planner, catalog } = fixture(undefined, {
+      revision: 1,
+      fields: { status: "string", totalCents: "integer" },
+    });
+
+    planner.observe({
+      kind: "list",
+      collection: "orders",
+      filters: [{ field: "status", op: "eq", scalar: true }],
+      sortField: "totalCents",
+    });
+
+    const publish = (representation: {
+      fields: string[];
+      schemaVersion: number;
+      appliedPosition?: string;
+      manifestVersion?: number;
+    }) => {
+      catalog.publish(catalog.current().generation, {
+        representations: [
+          {
+            engine: "duckdb",
+            collection: "orders",
+            fields: representation.fields,
+            schemaVersion: representation.schemaVersion,
+            sourceGeneration: 1,
+            ...(representation.appliedPosition === undefined ? {} : { appliedPosition: representation.appliedPosition }),
+            ...(representation.manifestVersion === undefined ? {} : { manifestVersion: representation.manifestVersion }),
+          },
+        ],
+      });
+    };
+    const listEngine = async () => (await planner.snapshot()).shapes.find((shape) => shape.kind === "list")?.catalogEngine;
+
+    publish({ fields: ["status", "totalCents"], schemaVersion: 1 });
+    expect(await listEngine()).toBe("postgres");
+
+    publish({ fields: ["status"], schemaVersion: 1, appliedPosition: "1", manifestVersion: 1 });
+    expect(await listEngine()).toBe("postgres");
+
+    publish({ fields: ["status", "totalCents"], schemaVersion: 2, appliedPosition: "1", manifestVersion: 1 });
+    expect(await listEngine()).toBe("postgres");
+
+    publish({ fields: ["totalCents", "status"], schemaVersion: 1, appliedPosition: "1", manifestVersion: 1 });
+    expect(await listEngine()).toBe("duckdb");
+
+    await planner.close();
+  });
+
   it("forgets a deleted collection and rejects a bad engine in a usage event", async () => {
     const { planner } = fixture();
 
@@ -205,8 +262,16 @@ describe("GET /v1/adaptation", () => {
     running = undefined;
   });
 
-  it("reports inactive without a provider and needs the key first", async () => {
-    const test = await startTestServer({ store: new MemoryStore() });
+  it("rejects a missing key before adaptation runs, then serves the inactive payload", async () => {
+    let calls = 0;
+    const test = await startTestServer({
+      store: new MemoryStore(),
+      adaptation: async () => {
+        calls += 1;
+
+        return INACTIVE_ADAPTATION;
+      },
+    });
 
     running = test.server;
 
@@ -214,12 +279,34 @@ describe("GET /v1/adaptation", () => {
 
     expect(missing.status).toBe(401);
     expect(missing.headers.get("www-authenticate")).toBe("Bearer");
-    expect(((await missing.json()) as { error: { code: string } }).error.code).toBe("unauthenticated");
+    expect(await missing.json()).toEqual({
+      error: { code: "unauthenticated", message: "A valid API key is required." },
+    });
+    expect(calls).toBe(0);
+
+    const early = await new Promise<number>((resolve) => {
+      const request = httpRequest(
+        `${test.server.url}/v1/adaptation`,
+        { method: "GET", headers: { "content-length": "1000" } },
+        (response) => {
+          response.resume();
+          resolve(response.statusCode ?? 0);
+          request.destroy();
+        },
+      );
+
+      request.on("error", () => undefined);
+      request.write("{");
+    });
+
+    expect(early).toBe(401);
+    expect(calls).toBe(0);
 
     const ok = await fetch(`${test.server.url}/v1/adaptation`, { headers: AUTH });
 
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ active: false, shapes: [], indexes: [], representations: [] });
+    expect(calls).toBe(1);
     expect(Object.isFrozen(INACTIVE_ADAPTATION)).toBe(true);
   });
 

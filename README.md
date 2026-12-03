@@ -320,6 +320,11 @@ after = page.nextPosition;
 
 `GET /v1/adaptation` (bearer key required, no parameters, headers or body) reports what the planner has learned. It changes nothing and never waits for a build.
 
+```bash
+curl -sS http://127.0.0.1:8080/v1/adaptation \
+  -H 'authorization: Bearer dev-key'
+```
+
 ```json
 {
   "active": true,

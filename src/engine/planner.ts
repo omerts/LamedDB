@@ -529,6 +529,7 @@ export class AdaptivePlanner {
       }))
       .sort((a, b) => compareText(a.collection, b.collection) || compareText(a.engine, b.engine));
     const shapes: AdaptationShape[] = [];
+    const schemas = new Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>();
 
     for (const [collection, state] of this.collections) {
       const deletedAt = this.pendingDeletes.get(collection);
@@ -594,7 +595,7 @@ export class AdaptivePlanner {
             fields: [...first.fields],
             ops: [...ops].sort(compareText),
             windows: { open, closed },
-            catalogEngine: this.catalogEngine(generation, collection, first.fields),
+            catalogEngine: await this.catalogEngine(generation, collection, first.fields, kind, schemas),
           };
 
           if (served !== undefined) {
@@ -617,24 +618,110 @@ export class AdaptivePlanner {
     return { active: true, shapes, indexes, representations };
   }
 
-  private catalogEngine(generation: ReturnType<Catalog["current"]>, collection: string, fields: readonly string[]): string {
+  private async catalogEngine(
+    generation: ReturnType<Catalog["current"]>,
+    collection: string,
+    fields: readonly string[],
+    kind: "list" | "aggregate",
+    schemas: Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>,
+  ): Promise<string> {
+    const writer = resolveWriter(generation, collection).writer;
     const readId = this.readEngineId;
 
-    if (readId !== undefined) {
-      const covering = generation.representations.some((representation) => {
-        return (
-          representation.collection === collection &&
-          representation.engine === readId &&
-          fields.every((field) => representation.fields.includes(field))
-        );
-      });
+    if (readId === undefined) {
+      return writer;
+    }
 
-      if (covering) {
-        return readId;
+    if (kind === "list") {
+      return this.listCatalogEngine(generation, collection, fields, readId, writer, schemas);
+    }
+
+    const covering = generation.representations.some((representation) => {
+      return (
+        representation.collection === collection &&
+        representation.engine === readId &&
+        fields.every((field) => representation.fields.includes(field))
+      );
+    });
+
+    return covering ? readId : writer;
+  }
+
+  /**
+   * The engine a full-record list of this shape is routed to.
+   * The same checks as `representationCovers`: the first ready representation
+   * for the derived read must match the collection revision and cover every
+   * declared field. Otherwise the list stays on the writer.
+   */
+  private async listCatalogEngine(
+    generation: ReturnType<Catalog["current"]>,
+    collection: string,
+    fields: readonly string[],
+    readId: string,
+    writer: string,
+    schemas: Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>,
+  ): Promise<string> {
+    const published = generation.representations.some((representation) => {
+      return representation.collection === collection && representation.engine === readId;
+    });
+
+    if (!published) {
+      return writer;
+    }
+
+    const schema = await this.collectionSchema(collection, schemas);
+
+    if (schema === null) {
+      return writer;
+    }
+
+    const representation = generation.representations.find((candidate) => {
+      return (
+        candidate.engine === readId &&
+        candidate.collection === collection &&
+        candidate.schemaVersion === schema.revision &&
+        candidate.appliedPosition !== undefined &&
+        candidate.manifestVersion !== undefined
+      );
+    });
+
+    if (representation === undefined) {
+      return writer;
+    }
+
+    const required = new Set<string>(Object.keys(schema.fields));
+
+    for (const field of fields) {
+      if (field !== "id") {
+        required.add(field);
       }
     }
 
-    return resolveWriter(generation, collection).writer;
+    for (const field of required) {
+      if (!representation.fields.includes(field)) {
+        return writer;
+      }
+    }
+
+    return readId;
+  }
+
+  private async collectionSchema(
+    collection: string,
+    schemas: Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>,
+  ): Promise<{ revision: number; fields: Readonly<Record<string, unknown>> } | null> {
+    const cached = schemas.get(collection);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const stored = await this.authority.getCollection(collection);
+    const schema = stored === null ? null : { revision: stored.revision, fields: stored.fields };
+
+    schemas.set(collection, schema);
+
+    return schema;
   }
 
   private readNow(): number {
