@@ -2,6 +2,7 @@
   "name": "lameddb",
   "version": "0.0.0",
   "description": "Cloud-native adaptive database with a TypeScript SDK and HTTP API.",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=20"

@@ -323,3 +323,5 @@ Opening an issue starts a coding agent. The agent implements the issue, runs the
 ## Not in this slice
 
 Idempotency for collection creation, event emit, consumer acknowledgements, push and long-poll delivery, the seven-day replay window, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create, collection read, and record get is rejected. `Idempotency-Key` on create, collection read, record get, and delete is rejected. `If-None-Match` on collection read, record get, and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`, and `after` and `limit` on `GET /v1/collections/{name}/changes`. A request body on get or delete is rejected. Those inputs are not silently ignored. The change log is not exposed through the MCP tool.
+
+License: MIT. See [LICENSE](LICENSE).
