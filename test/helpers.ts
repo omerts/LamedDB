@@ -45,6 +45,10 @@ export async function startTestServer(
     listenOptions.service = options.service;
   }
 
+  if (options.adaptation !== undefined) {
+    listenOptions.adaptation = options.adaptation;
+  }
+
   const routed = await openDefaultEngines(options);
 
   if (routed !== undefined) {

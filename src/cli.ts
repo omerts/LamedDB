@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { CollectionService } from "./collections/service.js";
+import type { AdaptationProvider } from "./engine/adaptation.js";
 import { openProductBackend } from "./engine/product-backend.js";
 import { listen, type ListenOptions } from "./http/server.js";
 import { MemoryStore } from "./storage/memory-store.js";
@@ -24,7 +25,13 @@ const databaseUrl = databaseUrlFromEnv(process.env);
 const engine = engineChoiceFromEnv(process.env);
 const backend = await openBackend(engine, databaseUrl, retention, maxChangeLogEntries);
 
-const listenOptions: ListenOptions = { port, host, apiKeys, service: backend.service };
+const listenOptions: ListenOptions = {
+  port,
+  host,
+  apiKeys,
+  service: backend.service,
+  ...(backend.adaptation !== undefined ? { adaptation: backend.adaptation } : {}),
+};
 
 try {
   const running = await listen(listenOptions);
@@ -49,6 +56,7 @@ try {
 
 interface OpenBackend {
   service: CollectionService;
+  adaptation?: AdaptationProvider;
   close(): Promise<void>;
 }
 

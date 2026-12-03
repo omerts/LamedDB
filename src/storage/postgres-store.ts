@@ -811,6 +811,21 @@ export class PostgresStore implements Store {
     return this.adaptiveFields.get(name)?.has(fieldName) ?? false;
   }
 
+  /** Every automatic equality index this store knows of. Reads the cache; the database only on first use. */
+  async listAdaptiveIndexes(): Promise<{ collection: string; field: string }[]> {
+    await this.ensureAdaptiveLoaded();
+
+    const indexes: { collection: string; field: string }[] = [];
+
+    for (const [collection, fields] of this.adaptiveFields) {
+      for (const field of fields.keys()) {
+        indexes.push({ collection, field });
+      }
+    }
+
+    return indexes;
+  }
+
   /**
    * Every record of one collection revision, from a single statement snapshot.
    * The rows are not copied here. `listRecords` copies only the page it returns.

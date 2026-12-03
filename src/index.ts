@@ -23,6 +23,14 @@ export type {
 } from "./engine/registry.js";
 export { Catalog, resolveWriter } from "./engine/catalog.js";
 export { AdaptivePlanner } from "./engine/planner.js";
+export { INACTIVE_ADAPTATION } from "./engine/adaptation.js";
+export type {
+  AdaptationIndex,
+  AdaptationProvider,
+  AdaptationRepresentation,
+  AdaptationShape,
+  AdaptationSnapshot,
+} from "./engine/adaptation.js";
 export type { PlannerOptions, ProjectionControl } from "./engine/planner.js";
 export { openProductBackend } from "./engine/product-backend.js";
 export type { ProductBackend, ProductBackendOptions } from "./engine/product-backend.js";

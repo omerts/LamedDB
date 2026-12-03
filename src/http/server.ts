@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
 import { CollectionService } from "../collections/service.js";
+import { INACTIVE_ADAPTATION, type AdaptationProvider } from "../engine/adaptation.js";
 import { LamedError } from "../errors.js";
 import { MemoryStore } from "../storage/memory-store.js";
 import type { Store } from "../storage/store.js";
@@ -9,6 +10,7 @@ import { isPlainObject, parseApiKeys, parseIdempotencyKey } from "../validate.js
 import { OversizedBodyError, readJsonBody, readLimitedBody } from "./body.js";
 
 const HEALTH_PATH = "/health";
+const ADAPTATION_PATH = "/v1/adaptation";
 const RECORD_PATH = /^\/v1\/collections\/([^/]+)\/records\/([^/]+)$/;
 const LIST_PATH = /^\/v1\/collections\/([^/]+)\/records$/;
 const QUERY_PATH = /^\/v1\/collections\/([^/]+)\/query$/;
@@ -21,6 +23,8 @@ export interface ListenOptions {
   host?: string;
   store?: Store;
   service?: CollectionService;
+  /** Read-only report of what the planner learned. Without it, the route reports `active: false`. */
+  adaptation?: AdaptationProvider;
   /**
    * At least one API key. The server refuses to start when this is missing or empty.
    * There is no switch that turns authentication off.
@@ -45,8 +49,9 @@ export async function listen(options: ListenOptions): Promise<RunningServer> {
   const settings = requireListenOptions(options);
   const apiKeys = parseApiKeys(settings.apiKeys);
   const service = settings.service ?? new CollectionService(settings.store ?? new MemoryStore());
+  const adaptation = settings.adaptation;
   const server = createServer((req, res) => {
-    void handleRequest(req, res, service, apiKeys);
+    void handleRequest(req, res, service, apiKeys, adaptation);
   });
   const host = settings.host ?? "127.0.0.1";
   const port = settings.port ?? 0;
@@ -95,9 +100,10 @@ async function handleRequest(
   res: ServerResponse,
   service: CollectionService,
   apiKeys: readonly string[],
+  adaptation: AdaptationProvider | undefined,
 ): Promise<void> {
   try {
-    const result = await route(req, service, apiKeys);
+    const result = await route(req, service, apiKeys, adaptation);
     writeJson(res, result.status, result.body, result.headers);
   } catch (error) {
     if (error instanceof LamedError) {
@@ -135,6 +141,7 @@ async function route(
   req: IncomingMessage,
   service: CollectionService,
   apiKeys: readonly string[],
+  adaptation: AdaptationProvider | undefined,
 ): Promise<HttpResult> {
   const method = req.method ?? "GET";
   const url = readRequestUrl(req.url);
@@ -163,6 +170,20 @@ async function route(
 
   if (path === HEALTH_PATH) {
     return methodNotAllowed(["GET"]);
+  }
+
+  if (path === ADAPTATION_PATH) {
+    if (method !== "GET") {
+      return methodNotAllowed(["GET"]);
+    }
+
+    rejectUnexpectedQuery(url);
+    rejectIfMatch(req);
+    rejectIdempotencyKey(req);
+    rejectIfNoneMatch(req, "If-None-Match is not supported on this request.");
+    await rejectUnexpectedBody(req, "GET");
+
+    return { status: 200, body: adaptation === undefined ? INACTIVE_ADAPTATION : await adaptation() };
   }
 
   if (path === "/v1/collections") {
@@ -528,6 +549,10 @@ function requireListenOptions(options: ListenOptions): ListenOptions {
       "invalid_argument",
       "At least one API key is required. The server refuses to start without apiKeys.",
     );
+  }
+
+  if (options.adaptation !== undefined && typeof options.adaptation !== "function") {
+    throw new LamedError("invalid_argument", "adaptation must be a function.", { parameter: "adaptation" });
   }
 
   return options;

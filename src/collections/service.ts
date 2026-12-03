@@ -243,6 +243,7 @@ export class CollectionService {
       collection: collectionName,
       filters: usageFilters(query.filters),
       sortField: query.sort.field,
+      engine: route.engineId,
     });
 
     const last = page.records[page.records.length - 1];
@@ -313,6 +314,7 @@ export class CollectionService {
       collection: collectionName,
       filters: usageFilters(parsed.filters),
       aggregateFields,
+      engine: route.engineId,
     });
 
     return result;
