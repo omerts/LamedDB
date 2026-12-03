@@ -1,0 +1,38 @@
+name: Factory task
+description: A well-formed task for the coding agent. Filing it (as the owner or a collaborator) starts a run.
+title: "[Factory] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The agent reads the title and this body. Be specific about the outcome and how it will be checked.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should change, and why?
+      placeholder: "Reject unknown query parameters on GET /v1/collections/{name} with 400 invalid_argument."
+    validations:
+      required: true
+  - type: textarea
+    id: affected-areas
+    attributes:
+      label: Affected areas
+      description: Files, routes, or modules likely involved (optional).
+      placeholder: |
+        src/http/server.ts
+        src/storage/
+        test/collections.test.ts
+    validations:
+      required: false
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: Observable conditions that mean the task is done, including failure paths.
+      placeholder: |
+        - [ ] Happy path behaves as described
+        - [ ] Invalid input returns 400 and storage is unchanged
+        - [ ] Tests cover the new behavior
+    validations:
+      required: true

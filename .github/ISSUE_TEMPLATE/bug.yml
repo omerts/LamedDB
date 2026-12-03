@@ -1,0 +1,27 @@
+name: Quick bug report
+description: A short bug report.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tip: issues labeled `needs-help`, `wontfix`, `invalid`, `duplicate`, or `question` are not picked up by the factory.
+  - type: textarea
+    id: description
+    attributes:
+      label: What went wrong?
+      description: A short description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: false
