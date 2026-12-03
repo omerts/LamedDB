@@ -345,4 +345,55 @@ Opening an issue starts a coding agent. The agent implements the issue, runs the
 
 Idempotency for collection creation, event emit, consumer acknowledgements, push and long-poll delivery, the seven-day replay window, per-key permissions, key rotation, tenancy, indexes, and richer queries (`OR`/`NOT`, sorting by strings or several fields) are follow-ups. Grouped aggregates, `select`, and `orderBy` on the query route are follow-ups. Listing and aggregates scan the collection. `If-Match` on create, collection read, and record get is rejected. `Idempotency-Key` on create, collection read, record get, and delete is rejected. `If-None-Match` on collection read, record get, and delete is rejected. A query parameter is rejected on every method, except `limit`, `cursor`, `sort`, and `filter[...]` on `GET /v1/collections/{name}/records`, and `after` and `limit` on `GET /v1/collections/{name}/changes`. A request body on get or delete is rejected. Those inputs are not silently ignored. The change log is not exposed through the MCP tool.
 
+## Software factory
+
+The software factory turns a ticket into a merged pull request. It sits on top of the issue trigger in [Factory](#factory) and does not change the database or its API. Each ticket has a spend cap of $15. A human decides what goes in the ticket, approves the spec and the plan, and merges.
+
+**Stages.** A ticket labelled `draft-spec` or `ai-ready` moves in this order:
+
+1. **Spec council.** Agents check feasibility and write acceptance criteria. `ai-ready` skips this stage and goes to planning.
+2. **Human approves the spec.**
+3. **Planning council.** Agents write a technical plan and check it for clashes.
+4. **Human approves the plan.** `/approve` approves a plan. `/abort` cancels the run.
+5. **Sandboxed coding agent.** An isolated checkout implements the plan, follows `AGENTS.md`, and runs typecheck, lint, and tests.
+6. **Pull request.** The agent opens a pull request.
+7. **Review swarm and Qodo review.** Reviewers check security, performance, logic, and whether the change matches the spec. Qodo reviews the pull request as well. Findings go through a verification pass, and a confirmed blocker goes back to the coding agent.
+8. **QA agent.** Integration and end-to-end tests. A failure goes back to the coding agent.
+9. **Human merge gate.** A human merges only after CI is green and Qodo's review of the final commit is done. A change Qodo skipped as trivial is not a finished review.
+10. **Post-merge feedback triage.** Learns from review comments and edits, and can update the agent rules.
+
+```mermaid
+flowchart TD
+  T["Ticket on GitHub<br/>draft-spec or ai-ready label"] --> S["Spec council<br/>feasibility, acceptance criteria"]
+  T -- "ai-ready skips ahead" --> P
+  S --> H1{{"Human approves spec"}}
+  H1 --> P["Planning council<br/>technical plan, clash check"]
+  P --> H2{{"Human approves plan"}}
+  H2 --> C["Sandboxed coding agent<br/>isolated checkout, typecheck, lint, tests"]
+  C --> PR["Pull request opened"]
+  PR --> R["Review swarm<br/>security, performance, logic, spec match<br/>plus Qodo review"]
+  R -- "confirmed blocker" --> C
+  R --> Q["QA agent<br/>integration and end-to-end tests"]
+  Q -- "failure" --> C
+  Q --> H3{{"Human merges, only after CI is green<br/>and Qodo's review of the final commit is done"}}
+  H3 --> F["Feedback triage<br/>learns from review comments and edits"]
+  F -. "updates agent rules" .-> C
+```
+
+**Labels.** `draft-spec` starts at the spec council. `ai-ready` skips ahead to planning. `in-progress` marks a ticket the factory is implementing. The platform applies `spec-council-approved`, `planning-council-approved`, `review-swarm-approved`, `qa-approved`, `needs-clarification`, and `in-review`. Do not add those by hand.
+
+**Qodo.** Qodo reviews the pull request. It may skip a change it judges trivial and withhold approval. That skip is not a finished review, and it is not a clean result. Before a merge, the human merge gate waits until the review of the final commit has finished, and the findings check passes:
+
+```bash
+npm run check:qodo-findings -- --pr-url <pull request url>
+```
+
+`scripts/check-qodo-findings.ts` exits `1` while a High or Medium finding is open, `0` when none are, and `2` when the findings cannot be read. It does not dismiss findings or lower severities, and it does not replace green CI or the human merge approval.
+
+**Known limits.**
+
+- The factory runs as a private cloud deployment. It is not reproducible from this repository alone: it needs cloud and model access.
+- Qodo reviews need an active Qodo plan, and Qodo may skip trivial changes.
+- Node 24 has a flaky auth test timeout.
+
 License: MIT. See [LICENSE](LICENSE).
