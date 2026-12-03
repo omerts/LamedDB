@@ -127,6 +127,7 @@ describe("adaptive postgres and duckdb", () => {
       await fixture.sustain(() => fixture.db.collection("orders").list({ filter: { status: "paid" } }));
 
       expect(await fixture.authority.hasAdaptiveIndex("orders", "status")).toBe(true);
+      expect(await fixture.authority.listAdaptiveIndexes()).toEqual([{ collection: "orders", field: "status" }]);
       expect(fixture.representations()).toEqual([]);
       expect(fixture.routes.at(-1)?.engineId).toBe("postgres");
       expect(await fixture.db.collection("orders").list({ filter: { status: "paid" } })).toEqual(

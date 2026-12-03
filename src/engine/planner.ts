@@ -1,12 +1,13 @@
 import { LamedError } from "../errors.js";
 import type { PostgresStore } from "../storage/postgres-store.js";
 import { isPlainObject, parseCollectionName, preview } from "../validate.js";
-import { Catalog, type ReadRepresentation } from "./catalog.js";
-import { EngineRegistry } from "./registry.js";
+import type { AdaptationShape, AdaptationSnapshot } from "./adaptation.js";
+import { Catalog, resolveWriter, type ReadRepresentation } from "./catalog.js";
+import { EngineRegistry, parseEngineId } from "./registry.js";
 import type { UsageEvent, UsageFilter } from "./usage.js";
 
 const FILTER_OPS = new Set(["eq", "ne", "gt", "gte", "lt", "lte", "in", "prefix"]);
-const EVENT_FIELDS = new Set(["kind", "collection", "filters", "aggregateFields", "sortField"]);
+const EVENT_FIELDS = new Set(["kind", "collection", "filters", "aggregateFields", "sortField", "engine"]);
 const EVENT_KINDS = new Set(["list", "aggregate", "write", "deleteCollection", "fallback"]);
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const OPTION_FIELDS = new Set([
@@ -54,6 +55,11 @@ interface ShapeState {
   fields: string[];
   forList: boolean;
   count: number;
+  listCount: number;
+  aggregateCount: number;
+  ops: Set<string>;
+  lastListEngine?: string;
+  lastAggregateEngine?: string;
 }
 
 interface WindowState {
@@ -206,12 +212,39 @@ export class AdaptivePlanner {
       return;
     }
 
-    const existing = open.shapes.get(shape.key);
+    let existing = open.shapes.get(shape.key);
 
     if (existing === undefined) {
-      open.shapes.set(shape.key, { kind: shape.kind, fields: shape.fields, forList: shape.forList, count: 1 });
+      existing = {
+        kind: shape.kind,
+        fields: shape.fields,
+        forList: shape.forList,
+        count: 0,
+        listCount: 0,
+        aggregateCount: 0,
+        ops: new Set(),
+      };
+      open.shapes.set(shape.key, existing);
+    }
+
+    existing.count += 1;
+
+    if (event.kind === "list") {
+      existing.listCount += 1;
     } else {
-      existing.count += 1;
+      existing.aggregateCount += 1;
+    }
+
+    for (const filter of event.filters ?? []) {
+      existing.ops.add(filter.op);
+    }
+
+    if (event.engine !== undefined) {
+      if (event.kind === "list") {
+        existing.lastListEngine = event.engine;
+      } else {
+        existing.lastAggregateEngine = event.engine;
+      }
     }
 
     if (shape.kind === "scan") {
@@ -472,27 +505,223 @@ export class AdaptivePlanner {
       return;
     }
 
-    if (now < state.open.start || now - state.open.start < this.windowMs) {
-      return;
+    const rolled = rolledWindows(state.open, state.closed, now, this.windowMs);
+
+    state.open = rolled.open;
+    state.closed = rolled.closed;
+  }
+
+  /**
+   * What the planner has learned, read without changing it. It does not roll windows,
+   * wait for a decision, or touch the clock beyond one read.
+   */
+  async snapshot(): Promise<AdaptationSnapshot> {
+    const now = this.readNow();
+    const generation = this.catalog.current();
+    const indexes = (typeof this.authority.listAdaptiveIndexes === "function" ? await this.authority.listAdaptiveIndexes() : [])
+      .map((index) => ({ collection: index.collection, field: index.field }))
+      .sort((a, b) => compareText(a.collection, b.collection) || compareText(a.field, b.field));
+    const representations = generation.representations
+      .map((representation) => ({
+        collection: representation.collection,
+        fields: [...representation.fields],
+        engine: representation.engine,
+      }))
+      .sort((a, b) => compareText(a.collection, b.collection) || compareText(a.engine, b.engine));
+    const shapes: AdaptationShape[] = [];
+    const schemas = new Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>();
+
+    for (const [collection, state] of this.collections) {
+      const deletedAt = this.pendingDeletes.get(collection);
+
+      if (deletedAt !== undefined && state.born <= deletedAt) {
+        continue;
+      }
+
+      const windows =
+        state.open === undefined
+          ? { open: undefined, closed: state.closed }
+          : rolledWindows(state.open, state.closed, now, this.windowMs);
+      const ordered = [...(windows.open === undefined ? [] : [windows.open]), ...windows.closed.slice().reverse()];
+      const keys = new Set<string>();
+
+      for (const window of ordered) {
+        for (const key of window.shapes.keys()) {
+          keys.add(key);
+        }
+      }
+
+      for (const key of keys) {
+        for (const kind of ["list", "aggregate"] as const) {
+          const count = (window: WindowState | undefined): number => {
+            const shape = window?.shapes.get(key);
+
+            return shape === undefined ? 0 : kind === "list" ? shape.listCount : shape.aggregateCount;
+          };
+          const open = count(windows.open);
+          const closed = windows.closed.map(count);
+
+          if (open === 0 && closed.every((value) => value === 0)) {
+            continue;
+          }
+
+          const ops = new Set<string>();
+          let first: ShapeState | undefined;
+          let served: string | undefined;
+
+          for (const window of ordered) {
+            const shape = window.shapes.get(key);
+
+            if (shape === undefined || count(window) === 0) {
+              continue;
+            }
+
+            first ??= shape;
+            served ??= kind === "list" ? shape.lastListEngine : shape.lastAggregateEngine;
+
+            for (const op of shape.ops) {
+              ops.add(op);
+            }
+          }
+
+          if (first === undefined) {
+            continue;
+          }
+
+          const entry: AdaptationShape = {
+            collection,
+            kind,
+            plan: first.kind,
+            fields: [...first.fields],
+            ops: [...ops].sort(compareText),
+            windows: { open, closed },
+            catalogEngine: await this.catalogEngine(generation, collection, first.fields, kind, schemas),
+          };
+
+          if (served !== undefined) {
+            entry.lastServedBy = served;
+          }
+
+          shapes.push(entry);
+        }
+      }
     }
 
-    const steps = Math.floor((now - state.open.start) / this.windowMs);
+    shapes.sort(
+      (a, b) =>
+        compareText(a.collection, b.collection) ||
+        compareText(a.kind, b.kind) ||
+        compareText(a.plan, b.plan) ||
+        compareText(a.fields.join(","), b.fields.join(",")),
+    );
 
-    const opened = state.open;
+    return { active: true, shapes, indexes, representations };
+  }
 
-    state.closed.push(opened);
+  private async catalogEngine(
+    generation: ReturnType<Catalog["current"]>,
+    collection: string,
+    fields: readonly string[],
+    kind: "list" | "aggregate",
+    schemas: Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>,
+  ): Promise<string> {
+    const writer = resolveWriter(generation, collection).writer;
+    const readId = this.readEngineId;
 
-    const blanks = Math.min(steps - 1, 2);
-
-    for (let step = 1; step <= blanks; step += 1) {
-      state.closed.push(emptyWindow(opened.start + step * this.windowMs));
+    if (readId === undefined) {
+      return writer;
     }
 
-    while (state.closed.length > 2) {
-      state.closed.shift();
+    if (kind === "list") {
+      return this.listCatalogEngine(generation, collection, fields, readId, writer, schemas);
     }
 
-    state.open = emptyWindow(state.open.start + steps * this.windowMs);
+    const covering = generation.representations.some((representation) => {
+      return (
+        representation.collection === collection &&
+        representation.engine === readId &&
+        fields.every((field) => representation.fields.includes(field))
+      );
+    });
+
+    return covering ? readId : writer;
+  }
+
+  /**
+   * The engine a full-record list of this shape is routed to.
+   * The same checks as `representationCovers`: the first ready representation
+   * for the derived read must match the collection revision and cover every
+   * declared field. Otherwise the list stays on the writer.
+   */
+  private async listCatalogEngine(
+    generation: ReturnType<Catalog["current"]>,
+    collection: string,
+    fields: readonly string[],
+    readId: string,
+    writer: string,
+    schemas: Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>,
+  ): Promise<string> {
+    const published = generation.representations.some((representation) => {
+      return representation.collection === collection && representation.engine === readId;
+    });
+
+    if (!published) {
+      return writer;
+    }
+
+    const schema = await this.collectionSchema(collection, schemas);
+
+    if (schema === null) {
+      return writer;
+    }
+
+    const representation = generation.representations.find((candidate) => {
+      return (
+        candidate.engine === readId &&
+        candidate.collection === collection &&
+        candidate.schemaVersion === schema.revision &&
+        candidate.appliedPosition !== undefined &&
+        candidate.manifestVersion !== undefined
+      );
+    });
+
+    if (representation === undefined) {
+      return writer;
+    }
+
+    const required = new Set<string>(Object.keys(schema.fields));
+
+    for (const field of fields) {
+      if (field !== "id") {
+        required.add(field);
+      }
+    }
+
+    for (const field of required) {
+      if (!representation.fields.includes(field)) {
+        return writer;
+      }
+    }
+
+    return readId;
+  }
+
+  private async collectionSchema(
+    collection: string,
+    schemas: Map<string, { revision: number; fields: Readonly<Record<string, unknown>> } | null>,
+  ): Promise<{ revision: number; fields: Readonly<Record<string, unknown>> } | null> {
+    const cached = schemas.get(collection);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const stored = await this.authority.getCollection(collection);
+    const schema = stored === null ? null : { revision: stored.revision, fields: stored.fields };
+
+    schemas.set(collection, schema);
+
+    return schema;
   }
 
   private readNow(): number {
@@ -504,6 +733,36 @@ export class AdaptivePlanner {
 
     return now;
   }
+}
+
+/** The windows after time reaches `now`. Pure: the inputs are not changed. */
+function rolledWindows(
+  open: WindowState,
+  closed: readonly WindowState[],
+  now: number,
+  windowMs: number,
+): { open: WindowState; closed: WindowState[] } {
+  if (now < open.start || now - open.start < windowMs) {
+    return { open, closed: [...closed] };
+  }
+
+  const steps = Math.floor((now - open.start) / windowMs);
+  const next = [...closed, open];
+  const blanks = Math.min(steps - 1, 2);
+
+  for (let step = 1; step <= blanks; step += 1) {
+    next.push(emptyWindow(open.start + step * windowMs));
+  }
+
+  while (next.length > 2) {
+    next.shift();
+  }
+
+  return { open: emptyWindow(open.start + steps * windowMs), closed: next };
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function quiet(state: CollectionPlan): boolean {
@@ -694,6 +953,10 @@ function parseUsageEvent(event: unknown): UsageEvent {
     }
 
     parsed.sortField = event.sortField;
+  }
+
+  if (event.engine !== undefined) {
+    parsed.engine = parseEngineId(event.engine);
   }
 
   return parsed;

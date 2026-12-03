@@ -5,6 +5,7 @@ import { DuckDbProjection } from "../storage/duckdb-projection.js";
 import { startLocalPostgres } from "../storage/local-postgres.js";
 import { PostgresStore } from "../storage/postgres-store.js";
 import type { PlannerEnvSettings } from "../validate.js";
+import type { AdaptationProvider } from "./adaptation.js";
 import { Catalog } from "./catalog.js";
 import { AdaptivePlanner } from "./planner.js";
 import { duckdbReadDescriptor, EngineRegistry, postgresStoreDescriptor } from "./registry.js";
@@ -25,6 +26,8 @@ export interface ProductBackendOptions {
 
 export interface ProductBackend {
   service: CollectionService;
+  /** Read-only view of what the planner has learned. */
+  adaptation: AdaptationProvider;
   close(): Promise<void>;
 }
 
@@ -103,12 +106,17 @@ export async function openProductBackend(options: ProductBackendOptions): Promis
   const ownedLocal = local;
   const service = new CollectionService(new Router(registry, catalog), {
     observe: (event) => {
-      planner.observe(event);
+      try {
+        planner.observe(event);
+      } catch {
+        // A usage event the planner rejects must not fail a read that already succeeded.
+      }
     },
   });
 
   return {
     service,
+    adaptation: () => planner.snapshot(),
     async close() {
       await closeQuietly(() => planner.close());
       await closeQuietly(() => reads.close());

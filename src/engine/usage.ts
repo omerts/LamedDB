@@ -8,6 +8,8 @@ export interface UsageEvent {
   /** Declared fields named by the aggregates. A count names none. */
   aggregateFields?: readonly string[];
   sortField?: string;
+  /** Engine that answered a list or an aggregate. Set only after a successful read. */
+  engine?: string;
 }
 
 export interface UsageFilter {

@@ -316,6 +316,27 @@ after = page.nextPosition;
 
 **Errors.** `401` without a key, before the query or a body is read. `404` for a missing collection. `405` with `Allow: GET` for other methods. `400` for an unknown query parameter, a bad `limit`, a malformed or not-yet-committed `after`, a body, `If-Match`, `If-None-Match`, or `Idempotency-Key`. `410` `position_expired` when `after` is no longer available.
 
+## Adaptation
+
+`GET /v1/adaptation` (bearer key required, no parameters, headers or body) reports what the planner has learned. It changes nothing and never waits for a build.
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/adaptation \
+  -H 'authorization: Bearer dev-key'
+```
+
+```json
+{
+  "active": true,
+  "shapes": [{ "collection": "orders", "kind": "list", "plan": "index", "fields": ["status"], "ops": ["eq"],
+    "windows": { "open": 2, "closed": [5, 4] }, "catalogEngine": "postgres", "lastServedBy": "postgres" }],
+  "indexes": [{ "collection": "orders", "field": "status" }],
+  "representations": [{ "collection": "orders", "fields": ["status", "totalCents"], "engine": "duckdb" }]
+}
+```
+
+`windows` counts observations in the open window and in each closed window (oldest first). `lastServedBy` is the engine that answered the latest request of that shape; `catalogEngine` is only a hint from the current catalog. With `LAMEDDB_ENGINE=memory`, or a server started with `listen({ store })` or `listen({ service })`, the answer is `{ "active": false, "shapes": [], "indexes": [], "representations": [] }`.
+
 ## Factory
 
 Opening an issue starts a coding agent. The agent implements the issue, runs the tests, and runs the Qodo review, then opens a pull request. A scheduled run picks up an open issue that was not started. The author must be the repository owner or a collaborator. Merging stays a later step, after the pull request is green and the Qodo review of that commit is clean.
